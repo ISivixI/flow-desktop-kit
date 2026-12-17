@@ -6,6 +6,13 @@
 #   ./install.sh --uninstall  put Flow's look, top bar and taskbar back, then remove the apps
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
+# RGB Lighting is written in Rust: build it wherever Rust and GTK's build files are (this may be a
+# container, before switching to the host below). Without them the other apps install as usual.
+if [ "$1" != "--uninstall" ] && [ -d "$here/flow-rgb" ] && command -v cargo >/dev/null \
+   && pkg-config --exists gtk4 libadwaita-1 2>/dev/null; then
+  echo "Building RGB Lighting..."
+  (cd "$here/flow-rgb" && cargo build --release --quiet)
+fi
 if [ -n "$CONTAINER_ID" ] && command -v distrobox-host-exec >/dev/null; then
   exec distrobox-host-exec sh "$here/install.sh" "$@"     # Flow apps run on the host
 fi
@@ -19,11 +26,16 @@ if [ "$1" = "--uninstall" ]; then
   rm -f "$BIN/flow-dock" "$BIN/flow-appearance" "$BIN/flow-apps" "$APPS/org.flowos.Appearance.desktop" \
         "$APPS/org.flowos.InstalledApps.desktop" "$ICONS/hicolor/scalable/apps/org.flowos.Appearance.svg" \
         "$ICONS/hicolor/scalable/apps/org.flowos.InstalledApps.svg" "$HOME/.config/autostart/flow-dock.desktop" \
-        "$HOME/.config/autostart/flow-appearance-login.desktop"
+        "$HOME/.config/autostart/flow-appearance-login.desktop" \
+        "$BIN/flow-rgb" "$APPS/org.flowos.RGB.desktop" "$ICONS/hicolor/scalable/apps/org.flowos.RGB.svg" \
+        "$HOME/.config/autostart/flow-rgb-restore.desktop"
   rm -rf "$HOME/.local/share/flow-desktop-kit"
   # The pointer override (a "FlowOS-Cursors" theme in the home folder), only if Appearance wrote it.
   if head -1 "$ICONS/FlowOS-Cursors/index.theme" 2>/dev/null | grep -q "^# Written by Flow Appearance"; then
     rm -rf "$ICONS/FlowOS-Cursors"
+  fi
+  if [ -f /etc/udev/rules.d/60-flow-rgb.rules ]; then
+    echo "RGB Lighting's access rule stays; to remove it: sudo rm /etc/udev/rules.d/60-flow-rgb.rules"
   fi
   echo "Removed. Flow's look, top bar, taskbar, Super key and pointer are back."
   echo "(WhiteSur icons and the macOS/We10XOS pointers stay in $ICONS; delete them if you like.)"
@@ -80,6 +92,13 @@ install -Dm755 "$here/install.sh" "$HOME/.local/share/flow-desktop-kit/install.s
 mkdir -p "$APPS"
 sed "s|^Exec=.*|Exec=$BIN/flow-appearance|" "$here/org.flowos.Appearance.desktop" > "$APPS/org.flowos.Appearance.desktop"
 sed "s|^Exec=.*|Exec=$BIN/flow-apps|" "$here/org.flowos.InstalledApps.desktop" > "$APPS/org.flowos.InstalledApps.desktop"
+if [ -x "$here/flow-rgb/target/release/flow-rgb" ]; then
+  install -Dm755 "$here/flow-rgb/target/release/flow-rgb" "$BIN/flow-rgb"
+  install -Dm644 "$here/flow-rgb/org.flowos.RGB.svg" "$ICONS/hicolor/scalable/apps/org.flowos.RGB.svg"
+  sed "s|^Exec=.*|Exec=$BIN/flow-rgb|" "$here/flow-rgb/org.flowos.RGB.desktop" > "$APPS/org.flowos.RGB.desktop"
+else
+  echo "RGB Lighting skipped: it needs Rust to build. On Flow OS: sudo pacman -S rust pkgconf, then run this again."
+fi
 gtk-update-icon-cache -q -t "$ICONS/hicolor" 2>/dev/null || true
 update-desktop-database "$APPS" 2>/dev/null || true
 

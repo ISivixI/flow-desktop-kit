@@ -34,7 +34,7 @@ DATA = GLib.get_user_data_dir()
 LOCAL_APPS = os.path.join(DATA, "applications")
 LOCAL_BIN = os.path.join(HOME, ".local/bin")
 KIT_UNINSTALLER = os.path.join(DATA, "flow-desktop-kit", "install.sh")
-KIT_DESKTOP = {"org.flowos.Appearance.desktop", "org.flowos.InstalledApps.desktop"}
+KIT_DESKTOP = {"org.flowos.Appearance.desktop", "org.flowos.InstalledApps.desktop", "org.flowos.RGB.desktop"}
 
 CSS = """
 .app-icon { -gtk-icon-size: 40px; }
@@ -348,7 +348,7 @@ class AppsWindow(Adw.ApplicationWindow):
             "local": "%s's menu entry%s will be moved to the Trash, so you can restore it later." % (
                 e.name, " and program" if len(e.remove) > 1 else ""),
             "kit": "This removes the whole Flow Desktop Kit: Appearance, the Mac-style dock, the top "
-                   "bar and Installed Apps. Flow's own look, top bar and taskbar come back.",
+                   "bar, Installed Apps and RGB Lighting. Flow's own look, top bar and taskbar come back.",
         }
         d = Adw.AlertDialog(heading="Uninstall %s?" % e.name, body=bodies.get(e.kind, ""))
         d.add_response("cancel", "Cancel")

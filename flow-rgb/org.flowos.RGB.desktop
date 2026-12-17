@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=RGB Lighting
+Comment=Set the colours and effects of your fans and RGB strips
+Exec=flow-rgb
+Icon=org.flowos.RGB
+Categories=Settings;HardwareSettings;
+Keywords=rgb;led;fans;lighting;colour;color;argb;asrock;polychrome;
+StartupWMClass=org.flowos.RGB
+StartupNotify=true

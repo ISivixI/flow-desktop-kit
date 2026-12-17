@@ -39,6 +39,14 @@ the Super key, and one simple **Appearance** app to set it all up, or to put Flo
   | This kit | Its own uninstaller |
 
   Apps that came with Flow OS are listed too, but have no Uninstall button: Flow needs some of them.
+- **RGB Lighting** (written in Rust): set the colour and effect of fans and LED strips on an ASRock
+  motherboard's RGB headers (Polychrome RGB, USB `26ce:01a2`). 14 effects (Static, Breathing,
+  Flash, Colour cycle, Rainbow, Wave and more), colour swatches or any colour, a speed slider, one
+  look for every header or each header on its own. Changes show at once and come back at sign-in.
+  The first time, **Allow access** adds a one-line system rule (it asks for your password) so your
+  account can talk to the lighting controller.
+
+![RGB Lighting](docs/rgb-lighting.png)
 
 ![Dock and top bar settings](docs/appearance-dock-topbar.png)
 
@@ -59,7 +67,8 @@ libadwaita) comes with Flow.
 
 3. Open **Appearance** from the Start menu and pick **GNOME with Mac dock**.
 
-Installed Apps also appears in the Start menu.
+Installed Apps and RGB Lighting also appear in the Start menu. RGB Lighting is built from source
+when Rust is available; on Flow OS, `sudo pacman -S rust pkgconf` before running the installer.
 
 The installer only writes to your home folder and never asks for a password. If they're missing it
 downloads:
@@ -135,6 +144,16 @@ downloaded icon and pointer themes stay in `~/.local/share/icons`; delete them i
 
 Built and tested on Flow OS with Wayfire, December 2026.
 
+### RGB Lighting
+
+- It finds the controller under `/sys/class/hidraw`, and talks to it with 64-byte HID reports. It only
+  *reads* the controller's tables (which headers are in use, LED counts, red/green order) and *sets
+  zones* (effect, colour, speed); it never rewrites the controller's own configuration.
+- Access: `/etc/udev/rules.d/60-flow-rgb.rules` tags the controller `uaccess`, so the person signed
+  in at the screen (not every account) can use it.
+- Your choice is kept in `~/.config/flow-rgb/settings.json` and put back at sign-in by
+  `flow-rgb --restore`. From a terminal: `flow-rgb --probe`, `flow-rgb --set all static ff0000`.
+
 ## Credits and licence
 
 - Appearance app icon and the dock's default icons: [WhiteSur icon theme](https://github.com/vinceliuice/WhiteSur-icon-theme)
@@ -142,5 +161,9 @@ Built and tested on Flow OS with Wayfire, December 2026.
 - [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell) (MIT).
 - Pointers: [apple_cursor](https://github.com/ful1e5/apple_cursor) and
   [We10XOS-cursors](https://github.com/yeyushengfan258/We10XOS-cursors) (GPL-3.0).
+
+- RGB Lighting's knowledge of the ASRock Polychrome USB protocol comes from studying
+  [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB)'s controller source; the implementation is
+  the kit's own.
 
 The kit itself is released under the [GNU General Public License v3.0](LICENSE).
