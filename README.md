@@ -1,0 +1,120 @@
+# Flow Desktop Kit
+
+A GNOME look for Flow OS: a Mac-style dock with magnification, a GNOME-style top bar, a Launchpad on
+the Super key, and one simple **Appearance** app to set it all up, or to put Flow's own look back.
+
+> This is an unofficial community project. It isn't made by or affiliated with the Flow OS team.
+
+![The Appearance app](docs/appearance.png)
+
+![The top bar](docs/topbar.png)
+
+## What you get
+
+- **Appearance**: one window to switch between *GNOME with Mac dock* and *Flow classic*, then
+  fine-tune light/dark, accent colour, window buttons, font, icons, pointer, dock and top bar.
+- **Mac-style dock**: replaces Flow's taskbar. WhiteSur icons, magnification, running-app dots,
+  pinned apps you can drag to reorder, Trash, and a right-click menu.
+- **Launchpad**: press **Super** (or click the grid icon on the dock) for a full-screen app grid with
+  search. Type to search, Enter opens the first match, Esc or a click on empty space closes it.
+- **GNOME-style top bar**: replaces Flow's top bar.
+  - Left: workspace dots (click for the Launchpad, scroll to switch workspace) and the app you're
+    using (click for New Window / Quit).
+  - Middle: the clock (click for a calendar and your notifications).
+  - Right: tray icons, Flow's performance mode (Normal, Gaming, Energy Saver, Minimal), then Wi-Fi,
+    volume and power, which open Flow's quick settings. Scroll there to change the volume.
+- **Hide on maximize**: maximize a window and the dock and top bar slide away. Push the pointer to
+  the bottom edge for the dock, or rest it at the top edge for the bar.
+- **Pointers**: Flow, GNOME, macOS or Windows-style, in Normal or Large.
+
+![Dock and top bar settings](docs/appearance-dock-topbar.png)
+
+![Performance mode menu](docs/performance-mode.png)
+
+## Install
+
+You need Flow OS on its normal **Wayfire** desktop. Everything else the kit needs (Python, GTK 4 and
+libadwaita) comes with Flow.
+
+1. Download this repository: click **Code → Download ZIP** above and unzip it, or run
+   `git clone https://github.com/ISivixI/flow-desktop-kit.git`.
+2. Open a terminal in the folder and run:
+
+   ```sh
+   ./install.sh
+   ```
+
+3. Open **Appearance** from the Start menu and pick **GNOME with Mac dock**.
+
+The installer only writes to your home folder and never asks for a password. If they're missing it
+downloads:
+- [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell), from the Arch mirror, checked against
+  pacman's signed package list
+- the [WhiteSur icons](https://github.com/vinceliuice/WhiteSur-icon-theme) (only the icon files are
+  copied; no downloaded code is run)
+- the [macOS](https://github.com/ful1e5/apple_cursor) and
+  [We10XOS](https://github.com/yeyushengfan258/We10XOS-cursors) pointer themes
+
+Running `./install.sh` again updates an existing install and restarts the dock.
+
+## Remove
+
+Pick **Flow classic** in Appearance to go back to Flow's own look at any time. To remove the kit
+completely:
+
+```sh
+./install.sh --uninstall
+```
+
+This puts Flow's look, top bar, taskbar, Super key and pointer back, then removes the apps. The
+downloaded icon and pointer themes stay in `~/.local/share/icons`; delete them if you like.
+
+## Using the dock
+
+| Action | What happens |
+| --- | --- |
+| Click | Opens the app, or brings its window to the front. Clicking the front app minimizes it; an app with several windows cycles through them. |
+| Middle-click | Opens a new window |
+| Right-click | New Window, Keep in / Remove from Dock, Quit, Dock Settings |
+| Drag a pinned icon | Moves it along the dock |
+| Apps (grid icon) | Opens the Launchpad (Flow's Start menu is still on Ctrl+Esc) |
+
+## Known limits
+
+- If you change light/dark in **Flow's own Settings**, Flow rewrites its crimson GTK styling. Pick
+  *GNOME with Mac dock* in Appearance again to fix it. Switching modes in Appearance is safe.
+- Flow's own window frames (for apps that don't draw their own title bar) keep their Windows-style
+  buttons. The Window buttons setting affects GTK and libadwaita apps.
+
+## How it works
+
+- Flow's shell reads the parts it shows from `FLOW_NATIVE_PARTS`. The dock restarts it without
+  `taskbar` and `bar` (`flow-dock --hide-taskbar`; `--show-taskbar` puts them all back), in its own
+  systemd scope, so stopping the dock never takes Flow's shell down with it.
+- Windows, workspaces and actions come from Wayfire's IPC socket. The top bar opens Flow's own
+  panels with `flow-shell ipc call control toggle` and `notifications toggle`, and switches modes
+  with `flow-mode`.
+- Tray icons use the standard StatusNotifierItem protocol. If Flow's shell isn't providing the tray
+  service, the dock does.
+- Super: the dock points the `<super>` entry of Wayfire's `command/bindings` at the Launchpad, over
+  D-Bus (`org.flowos.Dock`, action `launchpad`). If the dock isn't running, Super falls back to
+  Flow's Start menu.
+- Pointer: set live through Wayfire's `input/cursor_theme`, plus gsettings and GTK's settings.ini.
+  Flow resets Wayfire's settings at each sign-in, so `flow-appearance --login` puts your pointer back.
+- When a maximized window is restored, Wayfire scales it by how much the free screen area changed.
+  Hiding the dock and bar changes that, so the dock puts restored windows back at their exact size.
+- Settings live in `~/.config/flow-dock/config.json`, and the dock reloads them live. The GNOME look
+  writes `~/.config/gtk-{3,4}.0/gtk.css` and gsettings; Flow's originals are backed up in
+  `~/.local/share/flow-appearance/flow-backup`, and *Flow classic* restores them exactly.
+
+Built and tested on Flow OS with Wayfire, December 2026.
+
+## Credits and licence
+
+- Appearance app icon and the dock's default icons: [WhiteSur icon theme](https://github.com/vinceliuice/WhiteSur-icon-theme)
+  by vinceliuice (GPL-3.0). `whitesur-install.sh` follows WhiteSur's own install steps.
+- [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell) (MIT).
+- Pointers: [apple_cursor](https://github.com/ful1e5/apple_cursor) and
+  [We10XOS-cursors](https://github.com/yeyushengfan258/We10XOS-cursors) (GPL-3.0).
+
+The kit itself is released under the [GNU General Public License v3.0](LICENSE).

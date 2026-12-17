@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+"""Appearance: make Flow OS look like GNOME, with a Mac-style dock. GTK 4 + libadwaita."""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+
+import socket
+import struct
+
+CURSORS = [("flow", "Flow", "FlowOS-Cursors"), ("gnome", "GNOME", "Adwaita"),
+           ("mac", "macOS", "macOS"), ("windows", "Windows", "We10XOS-cursors")]
+CURSOR_SIZES = [("normal", "Normal", 24), ("large", "Large", 36)]
+FLOW_CURSOR = ("FlowOS-Cursors", 24)
+_HOME = os.path.expanduser("~")
+_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(_HOME, ".config")
+LOGIN_AUTOSTART = os.path.join(_CONFIG, "autostart", "flow-appearance-login.desktop")
+_STATE = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(_HOME, ".local/share"),
+                      "flow-appearance", "state.json")
+
+
+def wayfire_call(method, data=None):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(os.environ["WAYFIRE_SOCKET"])
+        msg = json.dumps({"method": method, "data": data or {}}).encode()
+        s.sendall(struct.pack("<I", len(msg)) + msg)
+        n = struct.unpack("<I", s.recv(4))[0]
+        body = b""
+        while len(body) < n:
+            body += s.recv(n - len(body))
+        s.close()
+        return json.loads(body)
+    except (OSError, KeyError, ValueError, struct.error):
+        return None
+
+
+def apply_cursor_live(theme, size):
+    """The compositor draws the pointer: tell Wayfire (takes effect at once)."""
+    return wayfire_call("wayfire/set-config-options",
+                        {"input/cursor_theme": theme, "input/cursor_size": str(size)})
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--login"]:
+    # Run at sign-in: Flow writes Wayfire's settings afresh each session, so put the cursor back.
+    import time
+    try:
+        with open(_STATE) as f:
+            cur = json.load(f).get("cursor")
+    except (OSError, ValueError):
+        cur = None
+    if cur:
+        for _ in range(20):
+            if apply_cursor_live(cur["theme"], cur["size"]):
+                break
+            time.sleep(0.5)
+    sys.exit(0)
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
+from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk  # noqa: E402
+
+def cursor_texture(theme, want=48):
+    """Read the arrow from an Xcursor theme, for the preview cards."""
+    for base in (os.path.join(_HOME, ".local/share/icons"), os.path.join(_HOME, ".icons"), "/usr/share/icons"):
+        for name in ("left_ptr", "default", "arrow"):
+            path = os.path.join(base, theme, "cursors", name)
+            if os.path.exists(path):
+                try:
+                    return _read_xcursor(path, want)
+                except (OSError, struct.error, ValueError, TypeError):
+                    return None
+    return None
+
+
+def _read_xcursor(path, want):
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:4] != b"Xcur":
+        return None
+    ntoc = struct.unpack_from("<I", data, 12)[0]
+    best = None
+    for i in range(ntoc):
+        kind, size, pos = struct.unpack_from("<III", data, 16 + i * 12)
+        if kind == 0xFFFD0002 and (best is None or abs(size - want) < abs(best[0] - want)):
+            best = (size, pos)
+    if best is None:
+        return None
+    _hdr, _t, _s, _v, w, h, _xh, _yh, _d = struct.unpack_from("<9I", data, best[1])
+    pixels = data[best[1] + 36: best[1] + 36 + w * h * 4]
+    return Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, GLib.Bytes.new(pixels), w * 4)
+
+
+APP_ID = "org.flowos.Appearance"
+HOME = os.path.expanduser("~")
+CONFIG = GLib.get_user_config_dir()
+STATE_DIR = os.path.join(GLib.get_user_data_dir(), "flow-appearance")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+BACKUP_DIR = os.path.join(STATE_DIR, "flow-backup")
+DOCK_CONFIG = os.path.join(CONFIG, "flow-dock", "config.json")
+DOCK_BIN = os.path.join(HOME, ".local/bin/flow-dock")
+AUTOSTART = os.path.join(CONFIG, "autostart", "flow-dock.desktop")
+FLOW_SETTINGS = os.path.join(GLib.get_user_state_dir(), "quickshell/by-shell/flowos/settings.json")
+GTK_CSS = {3: os.path.join(CONFIG, "gtk-3.0/gtk.css"), 4: os.path.join(CONFIG, "gtk-4.0/gtk.css")}
+GTK_INI = {3: os.path.join(CONFIG, "gtk-3.0/settings.ini"), 4: os.path.join(CONFIG, "gtk-4.0/settings.ini")}
+MARKER = "/* Written by Flow Appearance"
+
+# GNOME's accent colours, and the nearest Flow shell accent for each.
+ACCENTS = [
+    ("blue", "#3584e4", "blue"), ("teal", "#2190a4", "teal"), ("green", "#3a944a", "green"),
+    ("yellow", "#c88800", "amber"), ("orange", "#ed5b00", "coral"), ("red", "#e62d42", "red"),
+    ("pink", "#d56199", "rose"), ("purple", "#9141ac", "violet"), ("slate", "#6f8396", "graphite"),
+]
+ICON_THEMES = [("WhiteSur", "WhiteSur"), ("Adwaita", "Adwaita"), ("Papirus", "Papirus"), ("Flow", "FlowOS")]
+BUTTONS = [("right", "All, right", "appmenu:minimize,maximize,close"),
+           ("left", "All, left (Mac)", "close,minimize,maximize:appmenu"),
+           ("close", "Close only", "appmenu:close")]
+FONTS = [("adwaita", "Adwaita Sans", "Adwaita Sans 11"), ("inter", "Inter", "Inter 10.5")]
+
+DOCK_DEFAULTS = {
+    "pinned": ["flow-files", "flow-browser", "flow-store", "flow-notepad",
+               "flow-calc", "flow-settings", "org.flowos.Appearance"],
+    "icon_size": 48, "magnification": 1.8, "icon_theme": "WhiteSur-dark",
+    "replace_taskbar": True, "show_launchpad": True, "show_trash": True,
+    "top_bar": True, "show_mode": True, "clock_weekday": True,
+}
+
+
+# ------------------------------------------------------------------ files
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def set_ini(path, key, value):
+    """Set one key in a GTK settings.ini [Settings] section."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = ["[Settings]"]
+    out, done = [], False
+    for line in lines:
+        if line.split("=", 1)[0].strip() == key:
+            out.append(f"{key}={value}")
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append(f"{key}={value}")
+    write_text(path, "\n".join(out) + "\n")
+
+
+def clean_env():
+    env = dict(os.environ)
+    for var in ("LD_PRELOAD", "FLOW_DOCK_ENV"):
+        env.pop(var, None)
+    return env
+
+
+# ------------------------------------------------------------------ the desktop
+class Desktop:
+    """Reads and changes the real desktop settings."""
+
+    def __init__(self):
+        self.iface = Gio.Settings.new("org.gnome.desktop.interface")
+        self.wm = Gio.Settings.new("org.gnome.desktop.wm.preferences")
+        self.state = read_json(STATE_FILE, {})
+
+    def save_state(self):
+        write_json(STATE_FILE, self.state)
+
+    # ---- Flow backup, taken once, before the first change
+    def backup(self):
+        if self.state.get("backup"):
+            return
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        for ver, path in GTK_CSS.items():
+            if os.path.exists(path) and not open(path).read().startswith(MARKER):
+                shutil.copy2(path, os.path.join(BACKUP_DIR, f"gtk{ver}.css"))
+        flow = read_json(FLOW_SETTINGS, {})
+        self.state["backup"] = {
+            "color-scheme": self.iface.get_string("color-scheme"),
+            "gtk-theme": self.iface.get_string("gtk-theme"),
+            "icon-theme": self.iface.get_string("icon-theme"),
+            "font-name": self.iface.get_string("font-name"),
+            "accent-color": self.iface.get_string("accent-color"),
+            "button-layout": self.wm.get_string("button-layout"),
+            "flow-accent": flow.get("accent"),
+            "cursor-theme": self.iface.get_string("cursor-theme"),
+            "cursor-size": self.iface.get_int("cursor-size"),
+        }
+        self.save_state()
+
+    # ---- current values
+    @property
+    def dark(self):
+        return self.iface.get_string("color-scheme") != "prefer-light"
+
+    @property
+    def accent(self):
+        return self.iface.get_string("accent-color")
+
+    @property
+    def icon_family(self):
+        name = self.iface.get_string("icon-theme")
+        for _label, fam in ICON_THEMES:
+            if name == fam or name.startswith(fam + "-"):
+                return fam
+        return name
+
+    @property
+    def buttons(self):
+        layout = self.wm.get_string("button-layout")
+        return next((k for k, _l, v in BUTTONS if v == layout), None)
+
+    @property
+    def font(self):
+        name = self.iface.get_string("font-name")
+        return next((k for k, label, _v in FONTS if name.startswith(label)), None)
+
+    @property
+    def cursor(self):
+        return self.iface.get_string("cursor-theme"), self.iface.get_int("cursor-size")
+
+    def set_cursor(self, theme, size):
+        self.backup()
+        self.iface.set_string("cursor-theme", theme)
+        self.iface.set_int("cursor-size", size)
+        for path in GTK_INI.values():
+            set_ini(path, "gtk-cursor-theme-name", theme)
+            set_ini(path, "gtk-cursor-theme-size", str(size))
+        default_theme = os.path.join(GLib.get_user_data_dir(), "icons/default/index.theme")
+        is_flow = (theme, size) == FLOW_CURSOR
+        if is_flow:
+            if os.path.exists(default_theme) and "Flow Appearance" in open(default_theme).read():
+                os.remove(default_theme)
+        else:
+            # For apps that pick the pointer themselves (older X11 apps).
+            write_text(default_theme, "# Written by Flow Appearance\n[Icon Theme]\nInherits=%s\n" % theme)
+        apply_cursor_live(theme, size)
+        if is_flow:
+            self.state.pop("cursor", None)
+            if os.path.exists(LOGIN_AUTOSTART):
+                os.remove(LOGIN_AUTOSTART)
+        else:
+            self.state["cursor"] = {"theme": theme, "size": size}
+            write_text(LOGIN_AUTOSTART, "[Desktop Entry]\nType=Application\nName=Appearance (sign-in)\n"
+                       f"Exec=python3 {os.path.join(HOME, '.local/bin/flow-appearance')} --login\n"
+                       "NoDisplay=true\n")
+        self.save_state()
+        dock = read_json(DOCK_CONFIG, None)
+        if dock is not None:
+            dock["cursor_theme"], dock["cursor_size"] = theme, size
+            write_json(DOCK_CONFIG, dock)
+
+    @property
+    def style(self):
+        return self.state.get("style", "flow")
+
+    # ---- changes
+    def themed_icon_name(self, family, dark):
+        if family == "WhiteSur":
+            return "WhiteSur-dark" if dark else "WhiteSur"
+        if family == "Papirus":
+            return "Papirus-Dark" if dark else "Papirus-Light"
+        return family
+
+    def set_dark(self, dark):
+        self.backup()
+        self.iface.set_string("color-scheme", "prefer-dark" if dark else "prefer-light")
+        if self.iface.get_string("gtk-theme").startswith("adw-gtk3"):
+            self.iface.set_string("gtk-theme", "adw-gtk3-dark" if dark else "adw-gtk3")
+        fam = self.icon_family
+        if fam in ("WhiteSur", "Papirus"):
+            self.set_icons(fam)
+
+    def set_accent(self, name):
+        self.backup()
+        self.iface.set_string("accent-color", name)
+        flow_name = next(f for n, _h, f in ACCENTS if n == name)
+        flow = read_json(FLOW_SETTINGS, None)
+        if flow is not None:
+            flow["accent"] = flow_name
+            write_json(FLOW_SETTINGS, flow)
+        if self.style == "gnome":
+            self.write_gnome_css()
+
+    def set_icons(self, family):
+        self.backup()
+        name = self.themed_icon_name(family, self.dark)
+        self.iface.set_string("icon-theme", name)
+        for path in GTK_INI.values():
+            set_ini(path, "gtk-icon-theme-name", name)
+        dock = read_json(DOCK_CONFIG, dict(DOCK_DEFAULTS))
+        dock["icon_theme"] = name
+        write_json(DOCK_CONFIG, dock)
+
+    def set_buttons(self, key):
+        self.backup()
+        self.wm.set_string("button-layout", next(v for k, _l, v in BUTTONS if k == key))
+
+    def set_font(self, key):
+        self.backup()
+        value = next(v for k, _l, v in FONTS if k == key)
+        self.iface.set_string("font-name", value)
+        for path in GTK_INI.values():
+            set_ini(path, "gtk-font-name", value)
+
+    def write_gnome_css(self):
+        hexv = next((h for n, h, _f in ACCENTS if n == self.accent), "#3584e4")
+        head = (f"{MARKER} (GNOME look). Flow's own file is saved in\n"
+                f"   {BACKUP_DIR}; \"Restore Flow look\" puts it back. */\n")
+        write_text(GTK_CSS[4], head + ":root {\n  --accent-bg-color: %s;\n  --accent-fg-color: #ffffff;\n}\n" % hexv)
+        write_text(GTK_CSS[3], head + "@define-color accent_bg_color %s;\n@define-color accent_fg_color #ffffff;\n"
+                   "@define-color accent_color %s;\n" % (hexv, hexv))
+
+    # ---- presets
+    def apply_gnome(self):
+        self.backup()
+        self.state["style"] = "gnome"
+        self.save_state()
+        if self.accent not in [a[0] for a in ACCENTS] or self.accent == "red":
+            self.iface.set_string("accent-color", "blue")
+        self.set_accent(self.accent)
+        self.iface.set_string("gtk-theme", "adw-gtk3-dark" if self.dark else "adw-gtk3")
+        self.set_icons("WhiteSur")
+        self.set_font("adwaita")
+        self.set_buttons("right")
+        self.write_gnome_css()
+        cfg = read_json(DOCK_CONFIG, dict(DOCK_DEFAULTS))
+        cfg["top_bar"] = True
+        write_json(DOCK_CONFIG, cfg)
+        set_dock(True)
+
+    def apply_flow(self):
+        b = self.state.get("backup") or {}
+        for key in ("color-scheme", "gtk-theme", "icon-theme", "font-name", "accent-color"):
+            if b.get(key):
+                self.iface.set_string(key, b[key])
+        if b.get("button-layout"):
+            self.wm.set_string("button-layout", b["button-layout"])
+        for path in GTK_INI.values():
+            if b.get("icon-theme"):
+                set_ini(path, "gtk-icon-theme-name", b["icon-theme"])
+            if b.get("font-name"):
+                set_ini(path, "gtk-font-name", b["font-name"])
+        for ver, path in GTK_CSS.items():
+            saved = os.path.join(BACKUP_DIR, f"gtk{ver}.css")
+            if os.path.exists(saved):
+                shutil.copy2(saved, path)
+        flow = read_json(FLOW_SETTINGS, None)
+        if flow is not None:
+            if b.get("flow-accent"):
+                flow["accent"] = b["flow-accent"]
+            else:
+                flow.pop("accent", None)
+            write_json(FLOW_SETTINGS, flow)
+        self.set_cursor(b.get("cursor-theme") or FLOW_CURSOR[0], b.get("cursor-size") or FLOW_CURSOR[1])
+        self.state["style"] = "flow"
+        self.save_state()
+        set_dock(False)
+
+
+# ------------------------------------------------------------------ the dock
+def dock_pids():
+    pids = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            with open(f"/proc/{p}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        if len(argv) >= 2 and argv[0].endswith(b"python3") and argv[1].endswith(b"/flow-dock") \
+                and (len(argv) < 3 or not argv[2].startswith(b"--")):
+            pids.append(int(p))
+    return pids
+
+
+def dock_running():
+    return bool(dock_pids())
+
+
+def set_dock(on):
+    cfg = read_json(DOCK_CONFIG, dict(DOCK_DEFAULTS))
+    cfg["replace_taskbar"] = on
+    write_json(DOCK_CONFIG, cfg)
+    if on:
+        write_text(AUTOSTART, "[Desktop Entry]\nType=Application\nName=Flow Dock\n"
+                              f"Exec={DOCK_BIN}\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\n")
+        if not dock_running() and os.path.exists(DOCK_BIN):
+            subprocess.Popen([DOCK_BIN], env=clean_env(), start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.remove(AUTOSTART)
+        except OSError:
+            pass
+        for pid in dock_pids():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        if os.path.exists(DOCK_BIN):
+            subprocess.Popen([DOCK_BIN, "--show-taskbar"], env=clean_env(), start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ------------------------------------------------------------------ previews
+def rgba(spec):
+    c = Gdk.RGBA()
+    c.parse(spec)
+    return c
+
+
+def rounded(snap, x, y, w, h, r, color):
+    rr = Gsk.RoundedRect()
+    rr.init_from_rect(Graphene.Rect().init(x, y, w, h), r)
+    snap.push_rounded_clip(rr)
+    snap.append_color(rgba(color), rr.bounds)
+    snap.pop()
+
+
+class Preview(Gtk.Widget):
+    """A tiny drawing of the desktop in a given style."""
+
+    def __init__(self, kind):
+        super().__init__()
+        self.kind = kind
+        self.set_size_request(220, 132)
+
+    def do_snapshot(self, snap):
+        w, h = self.get_width(), self.get_height()
+        rr = Gsk.RoundedRect()
+        rr.init_from_rect(Graphene.Rect().init(0, 0, w, h), 10)
+        snap.push_rounded_clip(rr)
+        grad = Graphene.Rect().init(0, 0, w, h)
+        if self.kind == "gnome":
+            stops = [Gsk.ColorStop(), Gsk.ColorStop()]
+            stops[0].offset, stops[0].color = 0.0, rgba("#2a5aa8")
+            stops[1].offset, stops[1].color = 1.0, rgba("#7e3fa0")
+        else:
+            stops = [Gsk.ColorStop(), Gsk.ColorStop()]
+            stops[0].offset, stops[0].color = 0.0, rgba("#5a1630")
+            stops[1].offset, stops[1].color = 1.0, rgba("#d34a74")
+        snap.append_linear_gradient(grad, Graphene.Point().init(0, 0), Graphene.Point().init(w, h), stops)
+        # top bar
+        snap.append_color(rgba("rgba(0,0,0,0.75)"), Graphene.Rect().init(0, 0, w, 9))
+        if self.kind == "gnome":
+            rounded(snap, w / 2 - 14, 3, 28, 3, 1.5, "rgba(255,255,255,0.8)")   # centred clock
+        else:
+            rounded(snap, w - 34, 3, 28, 3, 1.5, "rgba(255,255,255,0.8)")
+        # a window
+        wx, wy, ww, wh = w * 0.18, h * 0.17, w * 0.64, h * 0.5
+        rounded(snap, wx, wy, ww, wh, 6, "#2b2b2f" if self.kind == "gnome" else "#14161c")
+        snap.append_color(rgba("#38383d" if self.kind == "gnome" else "#1d2029"),
+                          Graphene.Rect().init(wx, wy + 6, ww, 9))
+        rounded(snap, wx, wy, ww, 15, 6, "#38383d" if self.kind == "gnome" else "#1d2029")
+        if self.kind == "gnome":
+            for i in range(3):
+                rounded(snap, wx + ww - 12 - i * 10, wy + 4, 7, 7, 3.5, "rgba(255,255,255,0.35)")
+            rounded(snap, wx + 10, wy + 26, ww * 0.35, 8, 4, "#3584e4")
+        else:
+            for i, c in enumerate(("#ffffff55", "#ffffff55", "#ffffff55")):
+                rounded(snap, wx + ww - 12 - i * 11, wy + 4, 7, 7, 1.5, c)
+            rounded(snap, wx + 10, wy + 26, ww * 0.35, 8, 4, "#d01c4f")
+        for i in range(3):
+            rounded(snap, wx + 10, wy + 42 + i * 9, ww * (0.7 - i * 0.15), 4, 2, "rgba(255,255,255,0.15)")
+        # dock or taskbar
+        colors = ["#4aa3f0", "#f4f4f4", "#3c7be6", "#f6c344", "#2c2c2e", "#9a9aa0"]
+        if self.kind == "gnome":
+            n, s = len(colors), 13
+            dw = n * s + (n - 1) * 4 + 10
+            dx, dy = (w - dw) / 2, h - 23
+            rounded(snap, dx, dy, dw, 19, 6, "rgba(255,255,255,0.22)")
+            for i, c in enumerate(colors):
+                size = s + (5 if i == 2 else 2 if i in (1, 3) else 0)
+                x = dx + 5 + i * (s + 4) - (size - s) / 2
+                rounded(snap, x, dy + 3 + s - size, size, size, size * 0.24, c)
+        else:
+            snap.append_color(rgba("rgba(20,10,16,0.85)"), Graphene.Rect().init(0, h - 16, w, 16))
+            for i, c in enumerate(colors[:5]):
+                rounded(snap, w / 2 - 50 + i * 20, h - 13, 10, 10, 2, c)
+        snap.pop()
+
+
+class StyleCard(Gtk.ToggleButton):
+    def __init__(self, kind, title, subtitle):
+        super().__init__()
+        self.kind = kind
+        self.add_css_class("style-card")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.append(Preview(kind))
+        t = Gtk.Label(label=title, xalign=0, css_classes=["heading"])
+        s = Gtk.Label(label=subtitle, xalign=0, wrap=True, css_classes=["caption", "dim-label"])
+        box.append(t)
+        box.append(s)
+        self.set_child(box)
+
+
+CSS = """
+.style-card { padding: 10px; border-radius: 16px; background: alpha(currentColor, 0.05); }
+.style-card:checked { background: alpha(var(--accent-bg-color), 0.18);
+                      box-shadow: inset 0 0 0 2px var(--accent-bg-color); }
+.swatch { min-width: 30px; min-height: 30px; padding: 0; border-radius: 99px; }
+.swatch:checked { box-shadow: 0 0 0 2px var(--window-bg-color), 0 0 0 4px currentColor; }
+.icon-card { padding: 8px 10px; border-radius: 12px; }
+.cursor-tile { min-width: 96px; min-height: 64px; border-radius: 10px;
+               background: linear-gradient(135deg, #b9bec7, #6d727c); }
+.icon-card:checked { background: alpha(var(--accent-bg-color), 0.18);
+                     box-shadow: inset 0 0 0 2px var(--accent-bg-color); }
+"""
+
+
+# ------------------------------------------------------------------ window
+class AppearanceWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Appearance")
+        self.set_default_size(620, 820)
+        self.desk = Desktop()
+        self._busy = False
+
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS + "".join(".swatch-%s { background: %s; color: %s; }\n" % (n, h, h)
+                                           for n, h, _f in ACCENTS))
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.toasts = Adw.ToastOverlay()
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        page = Adw.PreferencesPage()
+        view.set_content(page)
+        self.toasts.set_child(view)
+        self.set_content(self.toasts)
+
+        # Style
+        g = Adw.PreferencesGroup(title="Style", description="Pick a look. You can fine-tune it below.")
+        cards = Gtk.Box(spacing=12, homogeneous=True)
+        self.card_gnome = StyleCard("gnome", "GNOME with Mac dock",
+                                    "GNOME colours and top bar, WhiteSur icons, and a dock that magnifies.")
+        self.card_flow = StyleCard("flow", "Flow classic", "Flow OS as it came: crimson accents and the taskbar.")
+        self.card_flow.set_group(self.card_gnome)
+        self.card_gnome.connect("toggled", self._on_style, "gnome")
+        self.card_flow.connect("toggled", self._on_style, "flow")
+        cards.append(self.card_gnome)
+        cards.append(self.card_flow)
+        g.add(cards)
+        page.add(g)
+
+        # Look
+        g = Adw.PreferencesGroup(title="Look")
+        row = Adw.ActionRow(title="Mode")
+        self.mode = Adw.ToggleGroup(valign=Gtk.Align.CENTER)
+        self.mode.add(Adw.Toggle(name="light", label="Light"))
+        self.mode.add(Adw.Toggle(name="dark", label="Dark"))
+        self.mode.connect("notify::active-name", self._on_mode)
+        row.add_suffix(self.mode)
+        g.add(row)
+
+        row = Adw.ActionRow(title="Accent colour")
+        swatches = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        self.swatches = {}
+        first = None
+        for name, hexv, _f in ACCENTS:
+            b = Gtk.ToggleButton(css_classes=["swatch", "swatch-" + name], tooltip_text=name.capitalize())
+            if first is None:
+                first = b
+            else:
+                b.set_group(first)
+            b.connect("toggled", self._on_accent, name)
+            swatches.append(b)
+            self.swatches[name] = b
+        row.add_suffix(swatches)
+        g.add(row)
+
+        row = Adw.ActionRow(title="Window buttons")
+        self.btns = Adw.ToggleGroup(valign=Gtk.Align.CENTER)
+        for key, label, _v in BUTTONS:
+            self.btns.add(Adw.Toggle(name=key, label=label))
+        self.btns.connect("notify::active-name", self._on_buttons)
+        row.add_suffix(self.btns)
+        g.add(row)
+
+        row = Adw.ActionRow(title="Font")
+        self.fonts = Adw.ToggleGroup(valign=Gtk.Align.CENTER)
+        for key, label, _v in FONTS:
+            self.fonts.add(Adw.Toggle(name=key, label=label))
+        self.fonts.connect("notify::active-name", self._on_font)
+        row.add_suffix(self.fonts)
+        g.add(row)
+
+        row = Adw.ActionRow(title="Wallpaper", subtitle="Opens Flow's wallpaper picker", activatable=True)
+        row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+        row.connect("activated", lambda *_: self._spawn(["flow-settings", "personalisation"]))
+        g.add(row)
+        page.add(g)
+
+        # Icons
+        g = Adw.PreferencesGroup(title="Icons")
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=4,
+                           min_children_per_line=2, homogeneous=True, column_spacing=8, row_spacing=8)
+        self.icon_cards = {}
+        first = None
+        for label, fam in ICON_THEMES:
+            b = Gtk.ToggleButton(css_classes=["icon-card", "flat"])
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            icons = Gtk.Box(spacing=4, halign=Gtk.Align.CENTER)
+            theme = Gtk.IconTheme()
+            theme.set_theme_name(self.desk.themed_icon_name(fam, True))
+            for n in ("system-file-manager", "utilities-terminal", "preferences-system"):
+                p = theme.lookup_icon(n, None, 32, self.get_scale_factor(), Gtk.TextDirection.NONE, 0)
+                icons.append(Gtk.Image(paintable=p, pixel_size=32))
+            box.append(icons)
+            box.append(Gtk.Label(label=label, css_classes=["caption-heading"]))
+            b.set_child(box)
+            if first is None:
+                first = b
+            else:
+                b.set_group(first)
+            b.connect("toggled", self._on_icons, fam)
+            flow.append(b)
+            self.icon_cards[fam] = b
+        g.add(flow)
+        page.add(g)
+
+        # Pointer
+        g = Adw.PreferencesGroup(title="Pointer")
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=4,
+                           min_children_per_line=2, homogeneous=True, column_spacing=8, row_spacing=8)
+        self.cursor_cards = {}
+        first = None
+        for key, label, theme in CURSORS:
+            b = Gtk.ToggleButton(css_classes=["icon-card", "flat"])
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            tile = Gtk.Box(css_classes=["cursor-tile"], halign=Gtk.Align.CENTER)
+            tex = cursor_texture(theme)
+            pic = Gtk.Picture(paintable=tex, can_shrink=False) if tex else Gtk.Label(label="Not installed")
+            pic.set_halign(Gtk.Align.CENTER)
+            pic.set_valign(Gtk.Align.CENTER)
+            pic.set_hexpand(True)
+            tile.append(pic)
+            box.append(tile)
+            box.append(Gtk.Label(label=label, css_classes=["caption-heading"]))
+            b.set_child(box)
+            b.set_sensitive(tex is not None)
+            if first is None:
+                first = b
+            else:
+                b.set_group(first)
+            b.connect("toggled", self._on_cursor, theme)
+            flow.append(b)
+            self.cursor_cards[theme] = b
+        g.add(flow)
+        self.cursor_size = Adw.ToggleGroup(valign=Gtk.Align.CENTER)
+        for key, label, _px in CURSOR_SIZES:
+            self.cursor_size.add(Adw.Toggle(name=key, label=label))
+        self.cursor_size.connect("notify::active-name", self._on_cursor_size)
+        g.set_header_suffix(self.cursor_size)
+        page.add(g)
+
+        # Dock
+        g = Adw.PreferencesGroup(title="Dock")
+        self.dock_switch = Adw.SwitchRow(title="Mac-style dock", subtitle="Replaces the Flow taskbar")
+        self.dock_switch.connect("notify::active", self._on_dock)
+        g.add(self.dock_switch)
+        self.size_row, self.size_scale = self._scale_row("Icon size", 32, 80, 4, "icon_size",
+                                                         lambda v: f"{int(v)} px")
+        self.mag_row, self.mag_scale = self._scale_row("Magnification", 1.0, 2.5, 0.1, "magnification",
+                                                       lambda v: "Off" if v < 1.05 else f"{v:.1f}×")
+        g.add(self.size_row)
+        g.add(self.mag_row)
+        self.lp_switch = Adw.SwitchRow(title="Show Launchpad")
+        self.lp_switch.connect("notify::active", self._on_dock_flag, "show_launchpad")
+        g.add(self.lp_switch)
+        self.trash_switch = Adw.SwitchRow(title="Show Trash")
+        self.trash_switch.connect("notify::active", self._on_dock_flag, "show_trash")
+        g.add(self.trash_switch)
+        self.super_switch = Adw.SwitchRow(title="Super key opens Launchpad",
+                                          subtitle="Off: the Super key opens Flow's Start menu")
+        self.super_switch.connect("notify::active", self._on_dock_flag, "super_launchpad")
+        g.add(self.super_switch)
+        self.maxhide_switch = Adw.SwitchRow(title="Hide dock and top bar when a window is maximized",
+                                            subtitle="Push the pointer to the screen edge to bring them back")
+        self.maxhide_switch.connect("notify::active", self._on_dock_flag, "hide_on_maximize")
+        g.add(self.maxhide_switch)
+        page.add(g)
+
+        # ---- top bar
+        g = Adw.PreferencesGroup(title="Top bar",
+                                 description="Workspaces and the app you're using on the left, the clock in the "
+                                             "middle, tray, performance mode and quick settings on the right.")
+        self.topbar_switch = Adw.SwitchRow(title="GNOME-style top bar",
+                                           subtitle="Replaces Flow's top bar. Needs the Mac-style dock on")
+        self.topbar_switch.connect("notify::active", self._on_topbar)
+        g.add(self.topbar_switch)
+        self.mode_switch = Adw.SwitchRow(title="Show performance mode",
+                                         subtitle="Normal, Gaming, Energy Saver or Minimal, with a menu to switch")
+        self.mode_switch.connect("notify::active", self._on_dock_flag, "show_mode")
+        g.add(self.mode_switch)
+        self.weekday_switch = Adw.SwitchRow(title="Show the weekday in the clock")
+        self.weekday_switch.connect("notify::active", self._on_dock_flag, "clock_weekday")
+        g.add(self.weekday_switch)
+        self.h24_switch = Adw.SwitchRow(title="24-hour clock")
+        self.h24_switch.connect("notify::active", self._on_dock_flag, "clock_24h")
+        g.add(self.h24_switch)
+        self.topbar_rows = (self.mode_switch, self.weekday_switch, self.h24_switch)
+        page.add(g)
+
+        self.load()
+
+    def _scale_row(self, title, lo, hi, step, key, fmt):
+        row = Adw.ActionRow(title=title)
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
+        scale.set_size_request(220, -1)
+        scale.set_draw_value(True)
+        scale.set_format_value_func(lambda _s, v: fmt(v))
+        scale.set_valign(Gtk.Align.CENTER)
+        scale.connect("value-changed", self._on_dock_value, key)
+        row.add_suffix(scale)
+        return row, scale
+
+    # ---- sync UI from the real settings
+    def load(self):
+        self._busy = True
+        d = self.desk
+        (self.card_gnome if d.style == "gnome" else self.card_flow).set_active(True)
+        self.mode.set_active_name("dark" if d.dark else "light")
+        if d.accent in self.swatches:
+            self.swatches[d.accent].set_active(True)
+        if d.buttons:
+            self.btns.set_active_name(d.buttons)
+        if d.font:
+            self.fonts.set_active_name(d.font)
+        if d.icon_family in self.icon_cards:
+            self.icon_cards[d.icon_family].set_active(True)
+        cfg = read_json(DOCK_CONFIG, dict(DOCK_DEFAULTS))
+        self.dock_switch.set_active(dock_running() or os.path.exists(AUTOSTART))
+        self.size_scale.set_value(cfg.get("icon_size", 48))
+        self.mag_scale.set_value(cfg.get("magnification", 1.8))
+        self.lp_switch.set_active(cfg.get("show_launchpad", True))
+        self.trash_switch.set_active(cfg.get("show_trash", True))
+        self.super_switch.set_active(cfg.get("super_launchpad", True))
+        self.maxhide_switch.set_active(cfg.get("hide_on_maximize", True))
+        self.topbar_switch.set_active(cfg.get("top_bar", True))
+        self.mode_switch.set_active(cfg.get("show_mode", True))
+        self.weekday_switch.set_active(cfg.get("clock_weekday", True))
+        h24 = cfg.get("clock_24h")
+        if h24 is None:  # follow Flow's own clock setting until changed here
+            h24 = read_json(FLOW_SETTINGS, {}).get("use24h", True)
+        self.h24_switch.set_active(bool(h24))
+        self._sync_topbar_rows()
+        theme, size = d.cursor
+        if theme in self.cursor_cards:
+            self.cursor_cards[theme].set_active(True)
+        self.cursor_size.set_active_name("large" if size >= 30 else "normal")
+        self._busy = False
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=2))
+
+    def _spawn(self, argv):
+        try:
+            subprocess.Popen(argv, env=clean_env(), start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            self.toast("Couldn't open " + argv[0])
+
+    # ---- handlers
+    def _on_style(self, card, kind):
+        if self._busy or not card.get_active():
+            return
+        if kind == "gnome":
+            self.desk.apply_gnome()
+            self.toast("GNOME look on. Open apps update when you reopen them.")
+        else:
+            self.desk.apply_flow()
+            self.toast("Flow look restored")
+        GLib.timeout_add(300, lambda: (self.load(), False)[1])
+
+    def _on_mode(self, *_):
+        if not self._busy:
+            self.desk.set_dark(self.mode.get_active_name() == "dark")
+
+    def _on_accent(self, b, name):
+        if not self._busy and b.get_active():
+            self.desk.set_accent(name)
+
+    def _on_buttons(self, *_):
+        if not self._busy and self.btns.get_active_name():
+            self.desk.set_buttons(self.btns.get_active_name())
+
+    def _on_font(self, *_):
+        if not self._busy and self.fonts.get_active_name():
+            self.desk.set_font(self.fonts.get_active_name())
+
+    def _on_icons(self, b, fam):
+        if not self._busy and b.get_active():
+            self.desk.set_icons(fam)
+
+    def _cursor_px(self):
+        return next(px for k, _l, px in CURSOR_SIZES if k == (self.cursor_size.get_active_name() or "normal"))
+
+    def _on_cursor(self, b, theme):
+        if not self._busy and b.get_active():
+            self.desk.set_cursor(theme, self._cursor_px())
+
+    def _on_cursor_size(self, *_):
+        if self._busy:
+            return
+        theme = next((t for t, b in self.cursor_cards.items() if b.get_active()), self.desk.cursor[0])
+        self.desk.set_cursor(theme, self._cursor_px())
+
+    def _sync_topbar_rows(self):
+        dock_on = self.dock_switch.get_active()
+        self.topbar_switch.set_sensitive(dock_on)
+        for row in self.topbar_rows:
+            row.set_sensitive(dock_on and self.topbar_switch.get_active())
+
+    def _on_topbar(self, row, _p):
+        self._sync_topbar_rows()
+        if not self._busy:
+            self._dock_set("top_bar", row.get_active())
+            self.toast("GNOME top bar on" if row.get_active() else "Flow's top bar is back")
+
+    def _on_dock(self, *_):
+        self._sync_topbar_rows()
+        if self._busy:
+            return
+        on = self.dock_switch.get_active()
+        set_dock(on)
+        self.toast("Dock on, taskbar hidden" if on else "Taskbar is back")
+
+    def _dock_set(self, key, value):
+        cfg = read_json(DOCK_CONFIG, dict(DOCK_DEFAULTS))
+        cfg[key] = value
+        write_json(DOCK_CONFIG, cfg)
+
+    def _on_dock_value(self, scale, key):
+        if self._busy:
+            return
+        v = scale.get_value()
+        if key == "icon_size":
+            v = int(round(v))
+        if key == "magnification":
+            v = 1.0 if v < 1.05 else round(v, 1)
+        # Wait until the slider settles, so the dock isn't resized on every pixel.
+        if getattr(self, "_pending", None):
+            GLib.source_remove(self._pending)
+        self._pending = GLib.timeout_add(150, lambda: (self._dock_set(key, v),
+                                                       setattr(self, "_pending", None), False)[2])
+
+    def _on_dock_flag(self, row, _p, key):
+        if not self._busy:
+            self._dock_set(key, row.get_active())
+
+
+class AppearanceApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_activate(self):
+        (self.props.active_window or AppearanceWindow(self)).present()
+
+
+if __name__ == "__main__":
+    # flow-appearance --apply gnome|flow   applies a style without opening the window
+    if len(sys.argv) == 3 and sys.argv[1] == "--apply":
+        d = Desktop()
+        {"gnome": d.apply_gnome, "flow": d.apply_flow}[sys.argv[2]]()
+        sys.exit(0)
+    sys.exit(AppearanceApp().run(sys.argv))

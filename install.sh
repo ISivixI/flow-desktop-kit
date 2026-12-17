@@ -1,0 +1,88 @@
+#!/bin/sh
+# Installs the Flow OS desktop kit for the current user: the Appearance app, and the
+# Mac-style dock with its Launchpad and GNOME-style top bar. Nothing outside your home
+# folder is changed.
+#   ./install.sh              install (downloads WhiteSur icons and gtk4-layer-shell if missing)
+#   ./install.sh --uninstall  put Flow's look, top bar and taskbar back, then remove the apps
+set -e
+here="$(cd "$(dirname "$0")" && pwd)"
+if [ -n "$CONTAINER_ID" ] && command -v distrobox-host-exec >/dev/null; then
+  exec distrobox-host-exec sh "$here/install.sh" "$@"     # Flow apps run on the host
+fi
+BIN="$HOME/.local/bin"; APPS="$HOME/.local/share/applications"
+DOCKLIB="$HOME/.local/share/flow-dock/lib"; ICONS="$HOME/.local/share/icons"
+
+if [ "$1" = "--uninstall" ]; then
+  [ -x "$BIN/flow-appearance" ] && python3 "$BIN/flow-appearance" --apply flow || true
+  # Wait until Flow's shell has its top bar and taskbar again before the dock is removed.
+  [ -x "$BIN/flow-dock" ] && python3 "$BIN/flow-dock" --show-taskbar || true
+  rm -f "$BIN/flow-dock" "$BIN/flow-appearance" "$APPS/org.flowos.Appearance.desktop" \
+        "$ICONS/hicolor/scalable/apps/org.flowos.Appearance.svg" "$HOME/.config/autostart/flow-dock.desktop" \
+        "$HOME/.config/autostart/flow-appearance-login.desktop"
+  echo "Removed. Flow's look, top bar, taskbar, Super key and pointer are back."
+  echo "(WhiteSur icons and the macOS/We10XOS pointers stay in $ICONS; delete them if you like.)"
+  exit 0
+fi
+
+# gtk4-layer-shell, from the Arch mirror, checked against pacman's signed package list.
+if [ ! -e "$DOCKLIB/libgtk4-layer-shell.so.0" ] && [ ! -e /usr/lib/libgtk4-layer-shell.so.0 ]; then
+  echo "Getting gtk4-layer-shell…"
+  tmp="$(mktemp -d)"; url="$(pacman -Sp gtk4-layer-shell)"; pkg="$(basename "$url" | sed 's/-x86_64.pkg.tar.zst$//')"
+  curl -fsSL -o "$tmp/pkg.tar.zst" "$url"
+  want="$(bsdtar -xOf /var/lib/pacman/sync/extra.db "$pkg/desc" | awk '/%SHA256SUM%/{getline;print}')"
+  got="$(sha256sum "$tmp/pkg.tar.zst" | cut -d' ' -f1)"
+  [ -n "$want" ] && [ "$want" = "$got" ] || { echo "gtk4-layer-shell checksum mismatch, stopping"; exit 1; }
+  mkdir -p "$tmp/x" "$DOCKLIB/girepository-1.0"; bsdtar -xf "$tmp/pkg.tar.zst" -C "$tmp/x"
+  cp -a "$tmp/x/usr/lib/"libgtk4-layer-shell.so* "$DOCKLIB/"
+  cp "$tmp/x/usr/lib/girepository-1.0/Gtk4LayerShell-1.0.typelib" "$DOCKLIB/girepository-1.0/"
+  rm -rf "$tmp"
+fi
+
+# WhiteSur icons, from the author's GitHub (only icon files are copied; no downloaded code runs).
+if [ ! -d "$ICONS/WhiteSur" ]; then
+  echo "Getting WhiteSur icons…"
+  tmp="$(mktemp -d)"
+  curl -fsSL https://codeload.github.com/vinceliuice/WhiteSur-icon-theme/tar.gz/refs/heads/master | tar -xz -C "$tmp"
+  bash "$here/whitesur-install.sh" "$tmp/WhiteSur-icon-theme-master"
+  rm -rf "$tmp"
+fi
+
+# Pointer themes: macOS (ful1e5/apple_cursor) and a Windows look (yeyushengfan258/We10XOS-cursors).
+if [ ! -d "$ICONS/macOS/cursors" ]; then
+  echo "Getting macOS pointers…"
+  tmp="$(mktemp -d)"
+  curl -fsSL https://github.com/ful1e5/apple_cursor/releases/download/v2.0.1/macOS.tar.xz | tar -xJ -C "$tmp"
+  rm -rf "$ICONS/macOS"; cp -a "$tmp/macOS" "$ICONS/macOS"; cp "$tmp/LICENSE" "$ICONS/macOS/LICENSE"
+  rm -rf "$tmp"
+fi
+if [ ! -d "$ICONS/We10XOS-cursors/cursors" ]; then
+  echo "Getting Windows-style pointers…"
+  tmp="$(mktemp -d)"
+  curl -fsSL https://codeload.github.com/yeyushengfan258/We10XOS-cursors/tar.gz/refs/heads/master | tar -xz -C "$tmp"
+  rm -rf "$ICONS/We10XOS-cursors"; cp -a "$tmp/We10XOS-cursors-master/dist" "$ICONS/We10XOS-cursors"
+  cp "$tmp/We10XOS-cursors-master/LICENSE" "$ICONS/We10XOS-cursors/LICENSE"
+  rm -rf "$tmp"
+fi
+
+install -Dm755 "$here/flow-dock" "$BIN/flow-dock"
+install -Dm755 "$here/flow-appearance" "$BIN/flow-appearance"
+install -Dm644 "$here/org.flowos.Appearance.svg" "$ICONS/hicolor/scalable/apps/org.flowos.Appearance.svg"
+mkdir -p "$APPS"
+sed "s|^Exec=.*|Exec=$BIN/flow-appearance|" "$here/org.flowos.Appearance.desktop" > "$APPS/org.flowos.Appearance.desktop"
+gtk-update-icon-cache -q -t "$ICONS/hicolor" 2>/dev/null || true
+update-desktop-database "$APPS" 2>/dev/null || true
+
+# A dock that is already running switches to the new version now, not at the next sign-in.
+old="$(pgrep -f "python3 $BIN/flow-dock\$" || true)"
+if [ -n "$old" ]; then
+  kill $old 2>/dev/null || true
+  sleep 1
+  if command -v systemd-run >/dev/null; then
+    setsid systemd-run --user --scope --quiet --collect --unit "flow-dock-$(date +%s)" "$BIN/flow-dock" \
+      >/dev/null 2>&1 </dev/null &
+  else
+    setsid "$BIN/flow-dock" >/dev/null 2>&1 </dev/null &
+  fi
+  echo "Restarted the dock."
+fi
+echo "Installed. Open \"Appearance\" from the Start menu."

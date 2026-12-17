@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Appearance
+Comment=Make the desktop look like GNOME, with a Mac-style dock
+Exec=flow-appearance
+Icon=org.flowos.Appearance
+Categories=Settings;DesktopSettings;
+Keywords=theme;dock;taskbar;icons;dark;light;accent;gnome;mac;whitesur;look;
+StartupWMClass=org.flowos.Appearance
+StartupNotify=true

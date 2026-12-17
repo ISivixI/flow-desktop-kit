@@ -1,0 +1,2478 @@
+#!/usr/bin/env python3
+"""Flow Dock: a macOS-style dock for Flow OS (Wayfire), with magnification.
+
+GTK 4 + gtk4-layer-shell. Running windows come from Wayfire's IPC socket.
+Settings live in ~/.config/flow-dock/config.json; the Appearance app edits them
+and the dock reloads them live.
+
+  flow-dock                  run the dock
+  flow-dock --hide-taskbar   restart the Flow shell without the parts the dock replaces
+                             (its taskbar, and its top bar if ours is on)
+  flow-dock --show-taskbar   restart the Flow shell with all its parts, as Flow ships it
+"""
+import ctypes
+import json
+import math
+import os
+import socket
+import struct
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".local/share/flow-dock")
+LIB = os.path.join(BASE, "lib")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "flow-dock")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+ENV_VARS = ("LD_PRELOAD", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH")
+
+DEFAULTS = {
+    "pinned": ["flow-files", "flow-browser", "flow-store", "flow-notepad",
+               "flow-calc", "flow-settings", "org.flowos.Appearance"],
+    "icon_size": 48,
+    "magnification": 1.8,
+    "icon_theme": "WhiteSur-dark",
+    "replace_taskbar": True,
+    "show_launchpad": True,
+    "show_trash": True,
+    "super_launchpad": True,
+    "hide_on_maximize": True,
+    "top_bar": True,
+    "show_mode": True,        # Flow's performance mode pill on the top bar
+    "clock_weekday": True,
+    "clock_24h": None,        # None: follow Flow's own clock setting
+}
+
+FLOW_PARTS = ["bar", "taskbar", "start", "control", "lock", "idle", "osk",
+              "desktop", "root", "installer"]
+
+
+# --------------------------------------------------------------- environment
+def _reexec_with_layer_shell():
+    """gtk4-layer-shell must be loaded before GTK, so restart with LD_PRELOAD."""
+    if os.environ.get("FLOW_DOCK_ENV") == "1":
+        return
+    lib = os.path.join(LIB, "libgtk4-layer-shell.so.0")
+    if not os.path.exists(lib):
+        lib = "/usr/lib/libgtk4-layer-shell.so.0"
+    env = dict(os.environ)
+    env["FLOW_DOCK_ENV"] = "1"
+    for var in ENV_VARS:
+        env["FLOW_DOCK_ORIG_" + var] = os.environ.get(var, "")
+    env["LD_PRELOAD"] = ":".join(p for p in (lib, os.environ.get("LD_PRELOAD")) if p)
+    env["LD_LIBRARY_PATH"] = ":".join(p for p in (LIB, os.environ.get("LD_LIBRARY_PATH")) if p)
+    env["GI_TYPELIB_PATH"] = ":".join(p for p in (os.path.join(LIB, "girepository-1.0"),
+                                                  os.environ.get("GI_TYPELIB_PATH")) if p)
+    os.execve(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:], env)
+
+
+def clean_env():
+    """The environment apps we launch should get (no layer-shell preload)."""
+    env = dict(os.environ)
+    for var in ENV_VARS:
+        orig = env.pop("FLOW_DOCK_ORIG_" + var, None)
+        if orig:
+            env[var] = orig
+        else:
+            env.pop(var, None)
+    env.pop("FLOW_DOCK_ENV", None)
+    return env
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONFIG_FILE) as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+
+# ------------------------------------------------------- Flow shell taskbar
+def _native_pid():
+    try:
+        out = subprocess.run(["pgrep", "-x", "flow-shell-nati"], capture_output=True, text=True)
+        pids = out.stdout.split()
+        return int(pids[0]) if pids else None
+    except (OSError, ValueError):
+        return None
+
+
+def flow_shell_parts():
+    pid = _native_pid()
+    if not pid:
+        return None
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            for item in f.read().split(b"\0"):
+                if item.startswith(b"FLOW_NATIVE_PARTS="):
+                    return item.split(b"=", 1)[1].decode().split()
+    except OSError:
+        pass
+    return list(FLOW_PARTS)
+
+
+def replaced_parts(cfg):
+    """The Flow shell parts our dock and top bar stand in for."""
+    parts = set()
+    if cfg.get("replace_taskbar"):
+        parts.add("taskbar")
+        if cfg.get("top_bar", True):
+            parts.add("bar")
+    return parts
+
+
+def set_flow_parts(hidden):
+    """Restart the Flow shell without the `hidden` parts. Returns True if it changed."""
+    parts = flow_shell_parts()
+    if parts is None:
+        return False
+    hidden = set(hidden) & {"taskbar", "bar"}
+    if {p for p in ("taskbar", "bar") if p not in parts} == hidden:
+        return False
+    full = FLOW_PARTS + [p for p in parts if p not in FLOW_PARTS]
+    parts = [p for p in full if p not in hidden and (p in parts or p in ("taskbar", "bar"))]
+    env = clean_env()
+    env["FLOW_NATIVE_PARTS"] = " ".join(parts)
+    subprocess.run(["flow-shell", "stop"], env=env)
+    time.sleep(0.8)
+    subprocess.Popen(_own_scope(["flow-shell", "start"]), env=env, start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        time.sleep(0.1)
+        if _native_pid():
+            return True
+    # Never leave the desktop without its shell.
+    subprocess.Popen(_own_scope(["flow-shell", "start"]), env=clean_env(), start_new_session=True)
+    return True
+
+
+def _own_scope(argv):
+    """Run Flow's shell in its own systemd scope. At sign-in the dock runs as a systemd unit,
+    and anything it starts would be stopped along with it, leaving a desktop with no shell."""
+    if shutil.which("systemd-run"):
+        return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                "--unit", "flow-shell-%d" % int(time.time() * 1000), *argv]
+    return argv
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("--hide-taskbar", "--show-taskbar"):
+    set_flow_parts(set() if sys.argv[1] == "--show-taskbar" else replaced_parts(load_config()))
+    sys.exit(0)
+
+_reexec_with_layer_shell()
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("Adw", "1")
+from gi.repository import Gdk, Gio, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
+try:
+    gi.require_version("GioUnix", "2.0")
+    from gi.repository import GioUnix  # noqa: E402
+    DesktopAppInfo = GioUnix.DesktopAppInfo
+except (ValueError, ImportError):
+    DesktopAppInfo = Gio.DesktopAppInfo
+from gi.repository import Gtk4LayerShell as Layer  # noqa: E402
+from gi.repository import Adw  # noqa: E402
+
+
+# ------------------------------------------------------------ input region
+class _CRect(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int),
+                ("width", ctypes.c_int), ("height", ctypes.c_int)]
+
+
+try:
+    _cairo = ctypes.CDLL("libcairo.so.2")
+    _cairo.cairo_region_create_rectangle.restype = ctypes.c_void_p
+    _cairo.cairo_region_create_rectangle.argtypes = [ctypes.POINTER(_CRect)]
+    _cairo.cairo_region_destroy.argtypes = [ctypes.c_void_p]
+    _gtk = ctypes.CDLL("libgtk-4.so.1")
+    _gtk.gdk_surface_set_input_region.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _capsule = ctypes.pythonapi.PyCapsule_GetPointer
+    _capsule.restype = ctypes.c_void_p
+    _capsule.argtypes = [ctypes.py_object, ctypes.c_char_p]
+except (OSError, AttributeError):
+    _cairo = None
+
+
+def set_input_rect(surface, x, y, w, h):
+    """Only this rectangle of the dock's surface takes clicks; the rest passes through."""
+    if _cairo is None or surface is None:
+        return
+    rect = _CRect(int(x), int(y), max(1, int(w)), max(1, int(h)))
+    region = _cairo.cairo_region_create_rectangle(ctypes.byref(rect))
+    _gtk.gdk_surface_set_input_region(_capsule(surface.__gpointer__, None), region)
+    _cairo.cairo_region_destroy(region)
+
+
+# ------------------------------------------------------------- Wayfire IPC
+class Wayfire:
+    def __init__(self):
+        self.sock = None
+
+    def _connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(os.environ["WAYFIRE_SOCKET"])
+        return s
+
+    @staticmethod
+    def send(sock, method, data=None):
+        msg = json.dumps({"method": method, "data": data or {}}).encode()
+        sock.sendall(struct.pack("<I", len(msg)) + msg)
+
+    @staticmethod
+    def recv(sock):
+        head = b""
+        while len(head) < 4:
+            chunk = sock.recv(4 - len(head))
+            if not chunk:
+                raise ConnectionError("wayfire closed the socket")
+            head += chunk
+        n = struct.unpack("<I", head)[0]
+        body = b""
+        while len(body) < n:
+            chunk = sock.recv(n - len(body))
+            if not chunk:
+                raise ConnectionError("wayfire closed the socket")
+            body += chunk
+        return json.loads(body)
+
+    def call(self, method, data=None):
+        for _ in range(2):
+            try:
+                if self.sock is None:
+                    self.sock = self._connect()
+                self.send(self.sock, method, data)
+                return self.recv(self.sock)
+            except (OSError, ConnectionError, KeyError):
+                self.sock = None
+        return None
+
+    def watch(self, callback):
+        """Calls callback(event) on the GLib main loop for every Wayfire event."""
+        try:
+            sock = self._connect()
+            self.send(sock, "window-rules/events/watch")
+            self.recv(sock)
+        except (OSError, ConnectionError, KeyError):
+            GLib.timeout_add_seconds(2, lambda: self.watch(callback) and False)
+            return False
+
+        def on_data(_fd, cond):
+            if cond & (GLib.IO_HUP | GLib.IO_ERR):
+                GLib.timeout_add_seconds(1, lambda: self.watch(callback) and False)
+                return False
+            try:
+                callback(self.recv(sock))
+            except (OSError, ConnectionError, ValueError):
+                GLib.timeout_add_seconds(1, lambda: self.watch(callback) and False)
+                return False
+            return True
+
+        GLib.io_add_watch(sock.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_data)
+        self._watch_sock = sock  # keep it alive
+        return False
+
+    def views(self):
+        res = self.call("window-rules/list-views")
+        if not isinstance(res, list):
+            return []
+        return [v for v in res if v.get("role") == "toplevel" and v.get("type") == "toplevel"
+                and v.get("mapped", True)]
+
+
+# ----------------------------------------------------------------- the apps
+# WhiteSur look-alikes for Flow's own app icons.
+ICON_ALIASES = {
+    "flow-files": ["system-file-manager", "org.gnome.Nautilus"],
+    "flow-calculator": ["accessories-calculator"],
+    "flow-notepad": ["accessories-text-editor"],
+    "flow-store": ["org.gnome.Software", "gnome-software"],
+    "flow-browser": ["google-chrome", "web-browser"],
+    "flow-taskmgr": ["utilities-system-monitor"],
+    "flow-snip": ["org.gnome.Screenshot"],
+    "flow-drivers": ["jockey"],
+    "flow-welcome": ["help-browser"],
+    "flow-android": ["android-studio"],
+    "claude-desktop": ["claude"],
+}
+GENERIC_EXES = {"distrobox-enter", "flatpak", "env", "sh", "bash", "python3", "python",
+                "flow-app", "flow-shell", "gio", "xdg-open"}
+
+
+class AppIndex:
+    def __init__(self):
+        self.reload()
+
+    def reload(self):
+        self.by_key = {}
+        self.infos = {}
+        exe_keys = {}
+        for info in Gio.AppInfo.get_all():
+            if not isinstance(info, DesktopAppInfo):
+                continue
+            did = info.get_id()[:-8] if info.get_id().endswith(".desktop") else info.get_id()
+            self.infos[did] = info
+            self.by_key.setdefault(did.lower(), did)
+            wm = info.get_startup_wm_class()
+            if wm:
+                self.by_key.setdefault(wm.lower(), did)
+            exe = os.path.basename(info.get_executable() or "")
+            if exe and exe not in GENERIC_EXES:
+                exe_keys.setdefault(exe.lower(), did)
+        for k, v in exe_keys.items():
+            self.by_key.setdefault(k, v)
+
+    def match(self, app_id):
+        a = (app_id or "").lower()
+        if not a:
+            return None
+        for key in (a, a.split(".")[-1]):
+            if key in self.by_key:
+                return self.by_key[key]
+        return None
+
+
+class Item:
+    def __init__(self, kind, key="", name="", info=None, icon_names=(), gicon=None):
+        self.kind = kind          # app | launchpad | trash | sep
+        self.key = key            # desktop id, or "raw:<app-id>" for unknown windows
+        self.name = name
+        self.info = info
+        self.icon_names = list(icon_names)
+        self.gicon = gicon
+        self.views = []
+        self.pinned = False
+        self.paintable = None
+        self.scale = 1.0          # animated magnification
+        self.bounce_until = 0.0
+        self.x = 0.0              # current layout, widget coordinates
+        self.size = 0.0
+        self.rest_center = 0.0
+
+
+class Slot:
+    __slots__ = ("scale", "x", "size", "rest_center")
+
+    def __init__(self):
+        self.scale, self.x, self.size, self.rest_center = 1.0, 0.0, 0.0, 0.0
+
+
+# --------------------------------------------------------------- the dock
+class DockView(Gtk.Widget):
+    PAD = 6           # panel padding around icons
+    GAP_BOTTOM = 6    # space between panel and screen edge
+    LABEL_H = 34      # room for the name bubble above a magnified icon
+
+    def __init__(self, dock):
+        super().__init__()
+        self.dock = dock
+        self.pointer_x = None
+        self.hovered = None
+        self.pressed = None
+        self.drag = None
+        self._tick = None
+        self._last_frame = None
+        self.state = {}
+        self.monitor = None       # Gdk.Monitor this dock sits on
+        self.autohide = False     # a maximized window is on this screen
+        self.revealed = False     # pointer pushed to the bottom edge while hidden
+        self.hide_t = 0.0         # 0 = shown, 1 = slid out of sight
+        self._hide_timer = None
+        self.set_hexpand(True)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", self._on_motion)
+        motion.connect("enter", self._on_motion)
+        motion.connect("leave", self._on_leave)
+        self.add_controller(motion)
+
+        click = Gtk.GestureClick(button=0)
+        click.connect("pressed", self._on_pressed)
+        click.connect("released", self._on_released)
+        self.add_controller(click)
+
+        drag = Gtk.GestureDrag(button=1)
+        drag.connect("drag-update", self._on_drag_update)
+        drag.connect("drag-end", self._on_drag_end)
+        self.add_controller(drag)
+
+    # ---- geometry
+    def g(self, it):
+        """This dock window's animation/layout state for an item (each monitor has its own)."""
+        st = self.state.get(it.key)
+        if st is None:
+            st = self.state[it.key] = Slot()
+        return st
+
+    @property
+    def base(self):
+        return float(self.dock.cfg["icon_size"])
+
+    @property
+    def mag(self):
+        return max(1.0, float(self.dock.cfg["magnification"]))
+
+    def spacing(self):
+        return max(4.0, self.base * 0.12)
+
+    def rest_panel_height(self):
+        return self.base + 2 * self.PAD
+
+    def surface_height(self):
+        return int(self.GAP_BOTTOM + self.PAD + self.base * self.mag + self.base * 0.4 + self.LABEL_H)
+
+    def exclusive_zone(self):
+        return int(self.GAP_BOTTOM + self.rest_panel_height())
+
+    def item_width(self, it, scale=None):
+        if it.kind == "sep":
+            return self.spacing() + 1
+        return self.base * (self.g(it).scale if scale is None else scale)
+
+    def layout(self):
+        items = self.dock.items
+        w = self.get_width()
+        sp = self.spacing()
+        rest = [self.item_width(it, 1.0) for it in items]
+        rest_total = sum(rest) + sp * max(0, len(items) - 1)
+        rest_left = (w - rest_total) / 2
+        x = rest_left
+        for it, rw in zip(items, rest):
+            self.g(it).rest_center = x + rw / 2
+            x += rw + sp
+        cur = [self.item_width(it) for it in items]
+        total = sum(cur) + sp * max(0, len(items) - 1)
+        extra = total - rest_total
+        if self.pointer_x is not None and rest_total > 0:
+            f = min(1.0, max(0.0, (self.pointer_x - rest_left) / rest_total))
+        else:
+            f = 0.5
+        x = rest_left - extra * f
+        for it, cw in zip(items, cur):
+            self.g(it).x = x
+            self.g(it).size = cw
+            x += cw + sp
+        left = self.g(items[0]).x - self.PAD if items else w / 2
+        right = self.g(items[-1]).x + self.g(items[-1]).size + self.PAD if items else w / 2
+        return left, right
+
+    def targets(self):
+        r = self.base * 2.4
+        for it in self.dock.items:
+            if it.kind == "sep" or self.pointer_x is None or self.mag <= 1.0:
+                yield it, 1.0
+                continue
+            d = abs(self.pointer_x - self.g(it).rest_center)
+            t = 1.0 + (self.mag - 1.0) * (math.cos(math.pi * d / r) + 1) / 2 if d < r else 1.0
+            yield it, t
+
+    # ---- animation
+    def animate(self):
+        if self._tick is None:
+            self._last_frame = None
+            self._tick = self.add_tick_callback(self._on_tick)
+
+    def _on_tick(self, _w, clock):
+        now = clock.get_frame_time() / 1e6
+        dt = 1 / 60 if self._last_frame is None else min(0.05, now - self._last_frame)
+        self._last_frame = now
+        moving = False
+        k = min(1.0, dt * 16)
+        for it, target in self.targets():
+            if abs(self.g(it).scale - target) > 0.002:
+                self.g(it).scale += (target - self.g(it).scale) * k
+                moving = True
+            else:
+                self.g(it).scale = target
+            if it.bounce_until > time.monotonic():
+                moving = True
+        target = self.hide_target()
+        if abs(self.hide_t - target) > 0.01:
+            self.hide_t += (target - self.hide_t) * min(1.0, dt * 12)
+            moving = True
+        else:
+            self.hide_t = target
+        self.queue_draw()
+        self.update_input_region()
+        if not moving:
+            self._tick = None
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    # ---- hide while a window is maximized
+    def hide_target(self):
+        return 1.0 if self.autohide and not self.revealed and not self.drag else 0.0
+
+    def set_autohide(self, on):
+        if on == self.autohide:
+            return
+        self.autohide = on
+        if not on:
+            self.revealed = False
+        win = self.get_root()
+        if win is not None:
+            # While hidden, maximized windows get the full height of the screen.
+            Layer.set_exclusive_zone(win, 0 if on else self.exclusive_zone())
+        self.animate()
+
+    def _schedule_hide(self):
+        if self._hide_timer:
+            GLib.source_remove(self._hide_timer)
+        def hide():
+            self._hide_timer = None
+            if self.pointer_x is None and not self.drag:
+                self.revealed = False
+                self.animate()
+            return False
+        self._hide_timer = GLib.timeout_add(600, hide)
+
+    def update_input_region(self):
+        native = self.get_native()
+        if not native:
+            return
+        h = self.get_height()
+        if self.hide_t > 0.98 and not self.revealed:
+            # Hidden: only a thin strip at the bottom edge, to bring the dock back.
+            set_input_rect(native.get_surface(), 0, h - 2, self.get_width(), 2)
+            return
+        left, right = self.layout()
+        if self.pointer_x is not None or self.drag:
+            top = min((h - self.GAP_BOTTOM - self.PAD - self.g(it).size for it in self.dock.items),
+                      default=h - self.exclusive_zone())
+        else:
+            top = h - self.exclusive_zone()
+        set_input_rect(native.get_surface(), left, top, right - left, h - top)
+
+    # ---- drawing
+    def do_snapshot(self, snap):
+        items = self.dock.items
+        if not items:
+            return
+        left, right = self.layout()
+        h = self.get_height()
+        if self.hide_t >= 0.999:
+            # Keep one near-invisible pixel: an empty frame would leave the surface with nothing.
+            keep = Gdk.RGBA()
+            keep.parse("rgba(0,0,0,0.01)")
+            snap.append_color(keep, Graphene.Rect().init(0, h - 1, 1, 1))
+            return
+        if self.hide_t > 0:
+            snap.translate(Graphene.Point().init(0, self.hide_t * (self.exclusive_zone() + 12)))
+        dark = self.dock.dark
+        panel_h = self.rest_panel_height()
+        panel_y = h - self.GAP_BOTTOM - panel_h
+        radius = min(22.0, panel_h * 0.32)
+
+        rr = Gsk.RoundedRect()
+        rr.init_from_rect(Graphene.Rect().init(left, panel_y, right - left, panel_h), radius)
+        bg = Gdk.RGBA()
+        bg.parse("rgba(28,28,32,0.42)" if dark else "rgba(246,246,248,0.55)")
+        snap.push_rounded_clip(rr)
+        snap.append_color(bg, rr.bounds)
+        snap.pop()
+        border = Gdk.RGBA()
+        border.parse("rgba(255,255,255,0.20)" if dark else "rgba(0,0,0,0.12)")
+        snap.append_border(rr, [1, 1, 1, 1], [border] * 4)
+
+        now = time.monotonic()
+        icon_bottom = h - self.GAP_BOTTOM - self.PAD
+        dot = Gdk.RGBA()
+        dot.parse("rgba(255,255,255,0.85)" if dark else "rgba(0,0,0,0.65)")
+        for it in items:
+            if it.kind == "sep":
+                line = Gdk.RGBA()
+                line.parse("rgba(255,255,255,0.25)" if dark else "rgba(0,0,0,0.18)")
+                cx = self.g(it).x + self.g(it).size / 2
+                snap.append_color(line, Graphene.Rect().init(cx - 0.5, panel_y + 10, 1, panel_h - 20))
+                continue
+            y = icon_bottom - self.g(it).size
+            if it.bounce_until > now:
+                t = (it.bounce_until - now)
+                y -= abs(math.sin(t * math.pi * 2.0)) * self.base * 0.35
+            if self.drag and self.drag["item"] is it:
+                y -= 6
+            p = self.dock.paintable_for(it, self.get_scale_factor())
+            if p is not None:
+                snap.save()
+                snap.translate(Graphene.Point().init(self.g(it).x, y))
+                p.snapshot(snap, self.g(it).size, self.g(it).size)
+                snap.restore()
+            if it.views:
+                r = 2.0
+                rr2 = Gsk.RoundedRect()
+                cx = self.g(it).x + self.g(it).size / 2
+                rr2.init_from_rect(Graphene.Rect().init(cx - r, h - self.GAP_BOTTOM - 4.5, 2 * r, 2 * r), r)
+                snap.push_rounded_clip(rr2)
+                snap.append_color(dot, rr2.bounds)
+                snap.pop()
+
+        hv = self.hovered
+        if hv is not None and hv in items and hv.kind != "sep" and not self.drag:
+            self._draw_label(snap, hv, icon_bottom - self.g(hv).size - 8)
+
+    def _draw_label(self, snap, it, bottom):
+        layout = self.create_pango_layout(it.name)
+        layout.set_font_description(Pango.FontDescription.from_string("Sans 10"))
+        _ink, logical = layout.get_pixel_extents()
+        tw, th = logical.width, logical.height
+        pw, ph = tw + 20, th + 8
+        cx = self.g(it).x + self.g(it).size / 2
+        x = max(4, min(self.get_width() - pw - 4, cx - pw / 2))
+        y = bottom - ph
+        rr = Gsk.RoundedRect()
+        rr.init_from_rect(Graphene.Rect().init(x, y, pw, ph), ph / 2)
+        bg = Gdk.RGBA()
+        bg.parse("rgba(40,40,44,0.88)" if self.dock.dark else "rgba(250,250,252,0.95)")
+        snap.push_rounded_clip(rr)
+        snap.append_color(bg, rr.bounds)
+        snap.pop()
+        fg = Gdk.RGBA()
+        fg.parse("#f5f5f7" if self.dock.dark else "#1d1d1f")
+        snap.save()
+        snap.translate(Graphene.Point().init(x + 10, y + 4))
+        snap.append_layout(layout, fg)
+        snap.restore()
+
+    def do_size_allocate(self, width, height, baseline):
+        GLib.idle_add(self.apply_demo)
+        GLib.idle_add(self.update_input_region)
+
+    def apply_demo(self):
+        demo = os.environ.get("FLOW_DOCK_DEMO_POINTER")  # testing aid: fake a hover at this x
+        if demo and self.dock.items and self.get_width() > 0:
+            self.pointer_x = self.get_width() * float(demo)
+            self.layout()
+            self.hovered = self.item_at(self.pointer_x, self.get_height() - 20)
+            self.animate()
+        return False
+
+    def do_measure(self, orientation, _for_size):
+        if orientation == Gtk.Orientation.VERTICAL:
+            h = self.surface_height()
+            return h, h, -1, -1
+        return 0, 0, -1, -1
+
+    # ---- input
+    def item_at(self, x, y):
+        h = self.get_height()
+        for it in self.dock.items:
+            if it.kind != "sep" and self.g(it).x <= x <= self.g(it).x + self.g(it).size \
+                    and y >= h - self.GAP_BOTTOM - self.PAD - self.g(it).size - 4:
+                return it
+        return None
+
+    def _on_motion(self, _c, x, y):
+        if self.autohide and not self.revealed:
+            self.revealed = True
+        if self._hide_timer:
+            GLib.source_remove(self._hide_timer)
+            self._hide_timer = None
+        self.pointer_x = x
+        self.layout()
+        self.hovered = self.item_at(x, y)
+        self.animate()
+
+    def _on_leave(self, *_):
+        self.pointer_x = None
+        self.hovered = None
+        if self.autohide and self.revealed:
+            self._schedule_hide()
+        self.animate()
+
+    def _on_pressed(self, gesture, _n, x, y):
+        self.pressed = self.item_at(x, y)
+
+    def _on_released(self, gesture, _n, x, y):
+        it = self.item_at(x, y)
+        # Compare by key: the icon list can be rebuilt between press and release.
+        if self.drag or it is None or self.pressed is None or it.key != self.pressed.key:
+            return
+        button = gesture.get_current_button()
+        if button == 1:
+            self.dock.activate_item(it)
+        elif button == 2 and it.kind == "app":
+            self.dock.launch(it)
+        elif button == 3:
+            self.dock.show_menu(self, it)
+
+    def _on_drag_update(self, gesture, dx, dy):
+        ok, sx, sy = gesture.get_start_point()
+        if not ok:
+            return
+        if self.drag is None:
+            it = self.item_at(sx, sy)
+            if it is None or not it.pinned or (abs(dx) < 8 and abs(dy) < 8):
+                return
+            self.drag = {"item": it}
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self.pointer_x = sx + dx
+        self.dock.drag_to(self, self.drag["item"], sx + dx)
+        self.animate()
+
+    def _on_drag_end(self, _g, _dx, _dy):
+        if self.drag:
+            self.drag = None
+            self.dock.save_pins()
+            self.animate()
+
+
+# ------------------------------------------------------------- launchpad
+SUPER_CMD = ("gdbus call --session --dest org.flowos.Dock --object-path /org/flowos/Dock "
+             "--method org.gtk.Actions.Activate launchpad '[]' '{}' >/dev/null 2>&1 "
+             "|| flow-shell ipc call start toggle")
+FLOW_SUPER_CMD = "flow-shell ipc call start toggle"
+
+LAUNCHPAD_CSS = """
+window.flow-launchpad { background: rgba(14, 14, 20, 0.58); }
+.lp-search { min-width: 440px; min-height: 40px; border-radius: 20px; padding: 0 14px;
+             background: rgba(255, 255, 255, 0.14); color: white; font-size: 12pt;
+             border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: none; outline: none; }
+.lp-search > text > placeholder { color: rgba(255, 255, 255, 0.55); }
+.lp-search image { color: rgba(255, 255, 255, 0.7); }
+.lp-tile { padding: 14px 8px 10px; border-radius: 22px; background: none; box-shadow: none;
+           border: none; color: white; }
+.lp-tile:hover { background: rgba(255, 255, 255, 0.10); }
+.lp-tile:focus-visible, .lp-tile.lp-first { background: rgba(255, 255, 255, 0.16);
+                                            outline: none; }
+.lp-label { color: white; font-size: 10.5pt; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7); }
+.lp-empty { color: rgba(255, 255, 255, 0.6); font-size: 13pt; }
+.lp-dots { color: white; }
+"""
+
+
+def set_super_command(wf, command):
+    """Point the Super key's entry in Wayfire's command bindings at `command`.
+
+    Wayfire keeps the [command] section as one list of [name, command, keys]; it only
+    applies changes made to that list, written back without the names."""
+    res = wf.call("wayfire/get-config-option", {"option": "command/bindings"}) or {}
+    entries = res.get("value")
+    if not isinstance(entries, list):
+        return False
+    changed = False
+    out = []
+    for _name, cmd, keys in entries:
+        if keys.strip() == "<super>" and cmd != command:
+            cmd, changed = command, True
+        out.append([cmd, keys])
+    if changed:
+        wf.call("wayfire/set-config-options", {"command/bindings": out})
+    return changed
+
+
+class Launchpad:
+    """A GNOME / macOS style app grid over the whole screen. Super toggles it."""
+    TILE_W, TILE_H = 156, 166
+
+    def __init__(self, dock):
+        self.dock = dock
+        self.win = None
+        self.monitor = None
+        self.anim = None
+
+    # ---- open / close
+    def toggle(self):
+        if self.win is not None and self.win.get_visible():
+            self.close()
+        else:
+            self.open()
+
+    def _focused_monitor(self):
+        res = self.dock.wf.call("window-rules/get-focused-output") or {}
+        name = (res.get("info") or {}).get("name")
+        monitors = Gdk.Display.get_default().get_monitors()
+        mons = [monitors.get_item(i) for i in range(monitors.get_n_items())]
+        return next((m for m in mons if m.get_connector() == name), mons[0] if mons else None)
+
+    def open(self):
+        mon = self._focused_monitor()
+        if self.win is None or mon is not self.monitor:
+            if self.win is not None:
+                self.win.destroy()
+            self._build(mon)
+        self.search.set_text("")
+        self._populate()
+        self.win.set_opacity(0.0)
+        self.win.present()
+        self.search.grab_focus()
+        self._fade(1.0)
+
+    def close(self):
+        if self.win is None or not self.win.get_visible():
+            return
+        self._fade(0.0, lambda: self.win.set_visible(False))
+
+    def _fade(self, to, done=None):
+        if self.anim is not None:
+            self.anim.skip()
+        target = Adw.PropertyAnimationTarget.new(self.win, "opacity")
+        self.anim = Adw.TimedAnimation.new(self.win, self.win.get_opacity(), to, 140, target)
+        self.anim.set_easing(Adw.Easing.EASE_OUT_CUBIC)
+        if done:
+            self.anim.connect("done", lambda *_: done())
+        self.anim.play()
+
+    # ---- window
+    def _build(self, monitor):
+        self.monitor = monitor
+        win = Gtk.Window(application=self.dock, decorated=False)
+        win.add_css_class("flow-launchpad")
+        Layer.init_for_window(win)
+        Layer.set_namespace(win, "flow-launchpad")
+        Layer.set_layer(win, Layer.Layer.OVERLAY)
+        if monitor is not None:
+            Layer.set_monitor(win, monitor)
+        for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+            Layer.set_anchor(win, edge, True)
+        Layer.set_exclusive_zone(win, -1)
+        Layer.set_keyboard_mode(win, Layer.KeyboardMode.EXCLUSIVE)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.search = Gtk.SearchEntry(placeholder_text="Search apps", halign=Gtk.Align.CENTER,
+                                      css_classes=["lp-search"], margin_top=56, margin_bottom=28)
+        self.search.connect("search-changed", lambda *_: self._populate())
+        self.search.connect("activate", self._on_enter)
+        self.search.set_key_capture_widget(win)
+        box.append(self.search)
+
+        self.stack = Gtk.Stack(vexpand=True, transition_type=Gtk.StackTransitionType.CROSSFADE,
+                               transition_duration=120)
+        self.carousel = Adw.Carousel(allow_scroll_wheel=True, allow_mouse_drag=True, vexpand=True)
+        self.stack.add_named(self.carousel, "pages")
+        self.results = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.stack.add_named(self.results, "results")
+        box.append(self.stack)
+        self.dots = Adw.CarouselIndicatorDots(carousel=self.carousel, halign=Gtk.Align.CENTER,
+                                              margin_bottom=40, css_classes=["lp-dots"])
+        box.append(self.dots)
+        win.set_child(box)
+
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_key)
+        win.add_controller(keys)
+        click = Gtk.GestureClick()
+        click.connect("released", self._on_background_click)
+        win.add_controller(click)
+        self.win = win
+        geo = monitor.get_geometry() if monitor is not None else None
+        self.size = (geo.width, geo.height) if geo else (1920, 1080)
+
+    def _grid_shape(self):
+        w, h = self.size
+        cols = max(4, min(8, int((w * 0.82) // self.TILE_W)))
+        rows = max(2, min(5, int((h - 250) // self.TILE_H)))
+        return cols, rows
+
+    # ---- contents
+    def _apps(self):
+        apps = []
+        for info in Gio.AppInfo.get_all():
+            if not info.should_show() or not isinstance(info, DesktopAppInfo):
+                continue
+            did = info.get_id()[:-8] if info.get_id().endswith(".desktop") else info.get_id()
+            it = self.dock._app_item(did)
+            if it is not None:
+                apps.append(it)
+        apps.sort(key=lambda it: it.name.casefold())
+        return apps
+
+    def _matches(self, query):
+        q = query.casefold().strip()
+        scored = []
+        for it in self._apps():
+            info = it.info
+            name = it.name.casefold()
+            extra = " ".join(filter(None, [info.get_generic_name(), info.get_description(),
+                                           " ".join(info.get_keywords() or []),
+                                           info.get_executable()])).casefold()
+            if name.startswith(q):
+                scored.append((0, it))
+            elif any(w.startswith(q) for w in name.split()):
+                scored.append((1, it))
+            elif q in name:
+                scored.append((2, it))
+            elif q in extra:
+                scored.append((3, it))
+        return [it for _s, it in sorted(scored, key=lambda p: p[0])]
+
+    def _tile(self, it, first=False):
+        btn = Gtk.Button(css_classes=["lp-tile"])
+        if first:
+            btn.add_css_class("lp-first")
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        img = Gtk.Image(paintable=self.dock.paintable_for(it, self.win.get_scale_factor()),
+                        pixel_size=96)
+        col.append(img)
+        col.append(Gtk.Label(label=it.name, css_classes=["lp-label"], ellipsize=Pango.EllipsizeMode.END,
+                             max_width_chars=15, width_chars=15, justify=Gtk.Justification.CENTER))
+        btn.set_child(col)
+        if len(it.name) > 15:
+            btn.set_tooltip_text(it.name)
+        btn.connect("clicked", lambda *_: self._launch(it))
+        return btn
+
+    def _grid(self, items, first=False):
+        cols, _rows = self._grid_shape()
+        grid = Gtk.Grid(column_spacing=10, row_spacing=14, halign=Gtk.Align.CENTER,
+                        valign=Gtk.Align.START, column_homogeneous=True)
+        for i, it in enumerate(items):
+            grid.attach(self._tile(it, first and i == 0), i % cols, i // cols, 1, 1)
+        return grid
+
+    def _populate(self):
+        query = self.search.get_text()
+        cols, rows = self._grid_shape()
+        per_page = cols * rows
+        if query.strip():
+            child = self.results.get_first_child()
+            while child:
+                nxt = child.get_next_sibling()
+                self.results.remove(child)
+                child = nxt
+            found = self._matches(query)[:per_page]
+            self.first_result = found[0] if found else None
+            if found:
+                self.results.append(self._grid(found, first=True))
+            else:
+                self.results.append(Gtk.Label(label="No apps match “%s”" % query,
+                                              css_classes=["lp-empty"], margin_top=80))
+            self.stack.set_visible_child_name("results")
+            self.dots.set_visible(False)
+            return
+        self.first_result = None
+        while self.carousel.get_n_pages():
+            self.carousel.remove(self.carousel.get_nth_page(0))
+        apps = self._apps()
+        for start in range(0, len(apps), per_page):
+            self.carousel.append(self._grid(apps[start:start + per_page]))
+        self.stack.set_visible_child_name("pages")
+        self.dots.set_visible(self.carousel.get_n_pages() > 1)
+
+    # ---- input
+    def _launch(self, it):
+        self.dock.launch(it)
+        self.close()
+
+    def _on_enter(self, *_):
+        if self.first_result is not None:
+            self._launch(self.first_result)
+
+    def _on_key(self, _c, keyval, _code, _state):
+        if keyval == Gdk.KEY_Escape:
+            if self.search.get_text():
+                self.search.set_text("")
+            else:
+                self.close()
+            return True
+        n, pos = self.carousel.get_n_pages(), round(self.carousel.get_position())
+        step = {Gdk.KEY_Page_Down: 1, Gdk.KEY_Page_Up: -1}.get(keyval)
+        if step is None:
+            return False
+        if 0 <= pos + step < n:
+            self.carousel.scroll_to(self.carousel.get_nth_page(pos + step), True)
+        return True
+
+    def _on_background_click(self, gesture, _n, x, y):
+        w = self.win.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while w is not None and w is not self.win:
+            if isinstance(w, (Gtk.Button, Gtk.SearchEntry, Adw.CarouselIndicatorDots)):
+                return
+            w = w.get_parent()
+        self.close()
+
+
+# ------------------------------------------------------------------ top bar
+TOPBAR_CSS = """
+window.flow-topbar { background: none; box-shadow: none; }
+.topbar { background-color: #000000; color: #f6f5f4; }
+button.tb { background: none; border: none; box-shadow: none; outline: none; color: #f6f5f4;
+            min-height: 24px; padding: 0 10px; margin: 4px 1px; border-radius: 999px;
+            font-weight: 700; font-size: 10.5pt; }
+button.tb:hover { background: rgba(255, 255, 255, 0.15); }
+button.tb:active, button.tb.open { background: rgba(255, 255, 255, 0.25); }
+button.tb image { color: #f6f5f4; }
+button.tb.tray { padding: 0 6px; }
+.ws-dot { background: rgba(255, 255, 255, 0.45); min-width: 7px; min-height: 7px;
+          border-radius: 999px; margin: 0 2px; }
+.ws-dot.active { background: #ffffff; min-width: 30px; }
+popover.tb-pop > contents { padding: 10px; }
+button.tb.mode { background: rgba(255, 255, 255, 0.18); padding: 0 12px; margin: 5px 4px; min-height: 22px; }
+button.tb.mode:hover { background: rgba(255, 255, 255, 0.28); }
+button.tb.mode.open { background: rgba(255, 255, 255, 0.34); }
+button.mode-row { padding: 6px 10px; }
+button.mode-row.current { background: alpha(@accent_bg_color, 0.25); }
+"""
+
+SNI_WATCHER_XML = """<node><interface name="org.kde.StatusNotifierWatcher">
+<method name="RegisterStatusNotifierItem"><arg name="service" type="s" direction="in"/></method>
+<method name="RegisterStatusNotifierHost"><arg name="service" type="s" direction="in"/></method>
+<property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+<property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+<property name="ProtocolVersion" type="i" access="read"/>
+<signal name="StatusNotifierItemRegistered"><arg type="s"/></signal>
+<signal name="StatusNotifierItemUnregistered"><arg type="s"/></signal>
+<signal name="StatusNotifierHostRegistered"/>
+</interface></node>"""
+SNI_WATCHER = "org.kde.StatusNotifierWatcher"
+
+# Flow's performance modes (flow-mode): name, label, icon, what it does.
+FLOW_MODES = [
+    ("normal", "Normal", "power-profile-balanced-symbolic", "Full effects: glass, blur and animations"),
+    ("gaming", "Gaming", "input-gaming-symbolic", "No blur, performance CPU, background indexing paused"),
+    ("saver", "Energy Saver", "power-profile-power-saver-symbolic", "No animations or blur, 60 Hz, power-saving CPU"),
+    ("minimal", "Minimal", "computer-symbolic", "Lightest desktop. Restarts the desktop and closes your apps"),
+]
+
+
+def quiet_launcher():
+    """A subprocess launcher without the layer-shell preload the dock runs with."""
+    launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+    for var in ENV_VARS + ("FLOW_DOCK_ENV",):
+        launcher.unsetenv(var)
+    return launcher
+
+
+class Status:
+    """Network, volume and battery icons for the top bar."""
+
+    def __init__(self, changed):
+        self.changed = changed
+        self.net = "network-offline-symbolic"
+        self.vol = "audio-volume-high-symbolic"
+        self.bat = None
+        self._proxies = {}
+        self._vol_pending = False
+        self._nm = self._proxy("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager",
+                               "org.freedesktop.NetworkManager")
+        if self._nm:
+            self._nm.connect("g-properties-changed", lambda *_: self.update_net())
+        self._up = self._proxy("org.freedesktop.UPower", "/org/freedesktop/UPower/devices/DisplayDevice",
+                               "org.freedesktop.UPower.Device")
+        if self._up:
+            self._up.connect("g-properties-changed", lambda *_: self.update_bat())
+        self.update_net()
+        self.update_bat()
+        self.update_vol()
+        self._watch_pulse()
+        GLib.timeout_add_seconds(10, lambda: (self.update_net(), True)[1])
+
+    def _proxy(self, name, path, iface):
+        key = (path, iface)
+        if key not in self._proxies:
+            try:
+                self._proxies[key] = Gio.DBusProxy.new_for_bus_sync(
+                    Gio.BusType.SYSTEM, Gio.DBusProxyFlags.NONE, None, name, path, iface, None)
+            except GLib.Error:
+                self._proxies[key] = None
+        return self._proxies[key]
+
+    @staticmethod
+    def _prop(proxy, name, default=None):
+        v = proxy.get_cached_property(name) if proxy else None
+        return v.unpack() if v is not None else default
+
+    def _wifi_strength(self):
+        nmn = "org.freedesktop.NetworkManager"
+        active = self._prop(self._nm, "PrimaryConnection", "/")
+        if active in ("/", None):
+            return None
+        ac = self._proxy(nmn, active, nmn + ".Connection.Active")
+        for dev in self._prop(ac, "Devices", []) or []:
+            ap = self._prop(self._proxy(nmn, dev, nmn + ".Device.Wireless"), "ActiveAccessPoint", "/")
+            if ap and ap != "/":
+                return self._prop(self._proxy(nmn, ap, nmn + ".AccessPoint"), "Strength")
+        return None
+
+    def update_net(self):
+        icon = "network-offline-symbolic"
+        try:
+            state = self._prop(self._nm, "State", 0) or 0
+            ctype = self._prop(self._nm, "PrimaryConnectionType", "") or ""
+            if state >= 50:
+                if ctype == "802-11-wireless":
+                    s = self._wifi_strength()
+                    s = 100 if s is None else s
+                    level = "excellent" if s > 75 else "good" if s > 50 else "ok" if s > 25 else "weak"
+                    icon = f"network-wireless-signal-{level}-symbolic"
+                elif ctype in ("vpn", "wireguard"):
+                    icon = "network-vpn-symbolic"
+                else:
+                    icon = "network-wired-symbolic"
+            elif state == 40:
+                icon = "network-wireless-acquiring-symbolic"
+        except Exception:  # noqa: BLE001 - never let a status glitch break the bar
+            pass
+        if icon != self.net:
+            self.net = icon
+            self.changed()
+
+    def update_bat(self):
+        bat = None
+        try:
+            if self._prop(self._up, "IsPresent", False) and self._prop(self._up, "Type", 0) == 2:
+                bat = self._prop(self._up, "IconName") or "battery-good-symbolic"
+        except Exception:  # noqa: BLE001
+            pass
+        if bat != self.bat:
+            self.bat = bat
+            self.changed()
+
+    def update_vol(self):
+        self._vol_pending = False
+        try:
+            proc = quiet_launcher().spawnv(["sh", "-c", "pactl get-sink-mute @DEFAULT_SINK@; "
+                                                        "pactl get-sink-volume @DEFAULT_SINK@"])
+        except GLib.Error:
+            return False
+
+        def done(p, res):
+            try:
+                _ok, out, _err = p.communicate_utf8_finish(res)
+            except GLib.Error:
+                return
+            out = out or ""
+            muted = "Mute: yes" in out
+            pct = [int(x) for x in __import__("re").findall(r"(\d+)%", out)]
+            v = max(pct) if pct else 0
+            icon = ("audio-volume-muted-symbolic" if muted or v == 0 else
+                    "audio-volume-low-symbolic" if v < 34 else
+                    "audio-volume-medium-symbolic" if v < 67 else "audio-volume-high-symbolic")
+            if icon != self.vol:
+                self.vol = icon
+                self.changed()
+        proc.communicate_utf8_async(None, None, done)
+        return False
+
+    def _watch_pulse(self):
+        try:
+            proc = quiet_launcher().spawnv(["pactl", "subscribe"])
+        except GLib.Error:
+            GLib.timeout_add_seconds(10, lambda: (self._watch_pulse(), False)[1])
+            return
+        stream = Gio.DataInputStream.new(proc.get_stdout_pipe())
+
+        def line(s, res):
+            try:
+                text, _n = s.read_line_finish_utf8(res)
+            except GLib.Error:
+                text = None
+            if text is None:  # pactl went away (audio server restart): try again later
+                GLib.timeout_add_seconds(5, lambda: (self._watch_pulse(), False)[1])
+                return
+            if ("sink" in text or "server" in text) and not self._vol_pending:
+                self._vol_pending = True
+                GLib.timeout_add(120, self.update_vol)
+            s.read_line_async(GLib.PRIORITY_DEFAULT, None, line)
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, line)
+        self._pulse = (proc, stream)
+
+
+class TrayItem:
+    def __init__(self, tray, bus_name, path):
+        self.tray, self.bus_name, self.path = tray, bus_name, path
+        self.props = {}
+        self._pending = False
+        self._sub = tray.bus.signal_subscribe(bus_name, "org.kde.StatusNotifierItem", None, path, None,
+                                              Gio.DBusSignalFlags.NONE, self._on_signal)
+        self.fetch()
+
+    def close(self):
+        self.tray.bus.signal_unsubscribe(self._sub)
+
+    def fetch(self):
+        self._pending = False
+        self.tray.bus.call(self.bus_name, self.path, "org.freedesktop.DBus.Properties", "GetAll",
+                           GLib.Variant("(s)", ("org.kde.StatusNotifierItem",)), GLib.VariantType("(a{sv})"),
+                           Gio.DBusCallFlags.NONE, 3000, None, self._got)
+        return False
+
+    def _got(self, bus, res):
+        try:
+            self.props = bus.call_finish(res).unpack()[0]
+        except GLib.Error:
+            return
+        self.tray.changed()
+
+    def _on_signal(self, *_):
+        if not self._pending:  # apps don't send PropertiesChanged: re-read on any change signal
+            self._pending = True
+            GLib.timeout_add(80, self.fetch)
+
+    @property
+    def visible(self):
+        return self.props.get("Status", "Active") != "Passive"
+
+    def paintable(self, theme, size, scale):
+        p = self.props
+        name = (p.get("Status") == "NeedsAttention" and p.get("AttentionIconName")) or p.get("IconName") or ""
+        tpath = p.get("IconThemePath") or ""
+        try:
+            if name and os.path.isabs(name) and os.path.exists(name):
+                return Gtk.IconPaintable.new_for_file(Gio.File.new_for_path(name), size, scale)
+            if name and tpath and os.path.isdir(tpath):
+                for root, _dirs, files in os.walk(tpath):
+                    for ext in (".png", ".svg", ".xpm", ""):
+                        if name + ext in files:
+                            return Gtk.IconPaintable.new_for_file(
+                                Gio.File.new_for_path(os.path.join(root, name + ext)), size, scale)
+            if name and theme.has_icon(name):
+                return theme.lookup_icon(name, None, size, scale, Gtk.TextDirection.LTR, 0)
+            pix = p.get("IconPixmap") or []
+            if pix:
+                w, h, data = max(pix, key=lambda t: t[0] * t[1])
+                data = bytes(data)
+                if w > 0 and h > 0 and len(data) >= w * h * 4:
+                    return Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.A8R8G8B8, GLib.Bytes.new(data), w * 4)
+        except (GLib.Error, TypeError, ValueError):
+            pass
+        return theme.lookup_icon("application-x-executable", None, size, scale, Gtk.TextDirection.LTR, 0)
+
+    # ---- clicks
+    def activate(self, bar, widget, method="Activate"):
+        def done(bus, res):
+            try:
+                bus.call_finish(res)
+            except GLib.Error:
+                if method == "Activate":
+                    self.menu(bar, widget)
+        if method == "Activate" and self.props.get("ItemIsMenu"):
+            self.menu(bar, widget)
+            return
+        self.tray.bus.call(self.bus_name, self.path, "org.kde.StatusNotifierItem", method,
+                           GLib.Variant("(ii)", (0, 0)), None, Gio.DBusCallFlags.NONE, 3000, None, done)
+
+    def menu(self, bar, widget):
+        mpath = self.props.get("Menu")
+        if not mpath or mpath == "/":
+            self.tray.bus.call(self.bus_name, self.path, "org.kde.StatusNotifierItem", "ContextMenu",
+                               GLib.Variant("(ii)", (0, 0)), None, Gio.DBusCallFlags.NONE, 3000, None, None)
+            return
+        bus, iface = self.tray.bus, "com.canonical.dbusmenu"
+
+        def got_layout(b, res):
+            try:
+                _rev, layout = b.call_finish(res).unpack()
+            except GLib.Error:
+                return
+            group = Gio.SimpleActionGroup()
+
+            def emit(cid):
+                bus.call(self.bus_name, mpath, iface, "Event",
+                         GLib.Variant("(isvu)", (cid, "clicked", GLib.Variant("i", 0), 0)),
+                         None, Gio.DBusCallFlags.NONE, 3000, None, None)
+
+            def build(children):
+                menu, section = Gio.Menu(), Gio.Menu()
+                for cid, props, kids in children:
+                    if not props.get("visible", True):
+                        continue
+                    if props.get("type") == "separator":
+                        if section.get_n_items():
+                            menu.append_section(None, section)
+                            section = Gio.Menu()
+                        continue
+                    label = props.get("label", "")
+                    if props.get("toggle-type") in ("checkmark", "radio") and props.get("toggle-state") == 1:
+                        label = "✓  " + label
+                    if kids or props.get("children-display") == "submenu":
+                        section.append_submenu(label, build(kids))
+                        continue
+                    act = Gio.SimpleAction.new(f"i{cid}", None)
+                    act.set_enabled(props.get("enabled", True))
+                    act.connect("activate", lambda *_a, c=cid: emit(c))
+                    group.add_action(act)
+                    section.append(label, f"tray.i{cid}")
+                if section.get_n_items():
+                    menu.append_section(None, section)
+                return menu
+            pop = Gtk.PopoverMenu.new_from_model(build(layout[2]))
+            pop.insert_action_group("tray", group)
+            bar.popup(pop, widget)
+
+        def shown(b, res):
+            try:
+                b.call_finish(res)
+            except GLib.Error:
+                pass
+            bus.call(self.bus_name, mpath, iface, "GetLayout",
+                     GLib.Variant("(iias)", (0, -1, [])), None, Gio.DBusCallFlags.NONE, 3000, None, got_layout)
+        bus.call(self.bus_name, mpath, iface, "AboutToShow", GLib.Variant("(i)", (0,)),
+                 None, Gio.DBusCallFlags.NONE, 1000, None, shown)
+
+
+class Tray:
+    """A StatusNotifierItem host (and watcher, if nobody else is) for tray icons."""
+
+    def __init__(self, changed):
+        self.changed = changed
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.me = self.bus.get_unique_name()
+        self.items = {}
+        self._watcher_subs = []
+        self._name_watches = {}
+        self._reg_id = None
+        self._own_id = None
+        self.host_name = f"org.kde.StatusNotifierHost-{os.getpid()}-1"
+        self._host_id = Gio.bus_own_name_on_connection(self.bus, self.host_name,
+                                                       Gio.BusNameOwnerFlags.NONE, None, None)
+        self._watch_id = Gio.bus_watch_name_on_connection(self.bus, SNI_WATCHER, Gio.BusNameWatcherFlags.NONE,
+                                                          self._watcher_up, self._watcher_gone)
+
+    def close(self):
+        Gio.bus_unwatch_name(self._watch_id)
+        self._stop_being_watcher()
+        Gio.bus_unown_name(self._host_id)
+        for key in list(self.items):
+            self._remove(key)
+
+    def ordered(self):
+        return [it for _k, it in sorted(self.items.items()) if it.visible and it.props]
+
+    # ---- items
+    def _add(self, service, sender=None):
+        if service.startswith("/"):
+            bus_name, path = sender, service
+        elif "/" in service:
+            bus_name, path = service.split("/", 1)
+            path = "/" + path
+        else:
+            bus_name, path = service, "/StatusNotifierItem"
+        key = bus_name + path
+        if key not in self.items and bus_name:
+            self.items[key] = TrayItem(self, bus_name, path)
+        return key
+
+    def _remove(self, key):
+        it = self.items.pop(key, None)
+        if it:
+            it.close()
+            self.changed()
+
+    # ---- someone else's watcher (Flow's shell)
+    def _watcher_up(self, _conn, _name, owner):
+        if owner == self.me:
+            return
+        self._stop_being_watcher()
+        for sig, cb in (("StatusNotifierItemRegistered", lambda s: self._add(s)),
+                        ("StatusNotifierItemUnregistered", lambda s: self._remove(self._key_of(s)))):
+            self._watcher_subs.append(self.bus.signal_subscribe(
+                owner, SNI_WATCHER, sig, "/StatusNotifierWatcher", None, Gio.DBusSignalFlags.NONE,
+                lambda *a, cb=cb: cb(a[5].unpack()[0])))
+        self.bus.call(SNI_WATCHER, "/StatusNotifierWatcher", SNI_WATCHER, "RegisterStatusNotifierHost",
+                      GLib.Variant("(s)", (self.host_name,)), None, Gio.DBusCallFlags.NONE, 3000, None, None)
+
+        def got(b, res):
+            try:
+                services = b.call_finish(res).unpack()[0]
+            except GLib.Error:
+                return
+            for s in services:
+                self._add(s)
+            self.changed()
+        self.bus.call(SNI_WATCHER, "/StatusNotifierWatcher", "org.freedesktop.DBus.Properties", "Get",
+                      GLib.Variant("(ss)", (SNI_WATCHER, "RegisteredStatusNotifierItems")),
+                      GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 3000, None, got)
+
+    def _key_of(self, service):
+        if "/" in service and not service.startswith("/"):
+            return service.split("/", 1)[0] + "/" + service.split("/", 1)[1]
+        return service + "/StatusNotifierItem"
+
+    def _watcher_gone(self, *_):
+        for sub in self._watcher_subs:
+            self.bus.signal_unsubscribe(sub)
+        self._watcher_subs = []
+        for key in list(self.items):
+            self._remove(key)
+        GLib.timeout_add(300, self._become_watcher)
+
+    # ---- our own watcher, when Flow's isn't there
+    def _become_watcher(self):
+        if self._own_id is not None:
+            return False
+        info = Gio.DBusNodeInfo.new_for_xml(SNI_WATCHER_XML).interfaces[0]
+        try:
+            self._reg_id = self.bus.register_object("/StatusNotifierWatcher", info, self._call, self._get, None)
+        except GLib.Error:
+            return False
+        self._own_id = Gio.bus_own_name_on_connection(
+            self.bus, SNI_WATCHER, Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT, None,
+            lambda *_: self._stop_being_watcher())
+        return False
+
+    def _stop_being_watcher(self):
+        if self._own_id is not None:
+            Gio.bus_unown_name(self._own_id)
+            self._own_id = None
+        if self._reg_id is not None:
+            self.bus.unregister_object(self._reg_id)
+            self._reg_id = None
+        for w in self._name_watches.values():
+            Gio.bus_unwatch_name(w)
+        self._name_watches = {}
+
+    def _emit(self, signal, *args):
+        sig = "(" + "s" * len(args) + ")"
+        self.bus.emit_signal(None, "/StatusNotifierWatcher", SNI_WATCHER, signal,
+                             GLib.Variant(sig, args) if args else None)
+
+    def _call(self, _conn, sender, _path, _iface, method, params, invocation):
+        if method == "RegisterStatusNotifierItem":
+            service = params.unpack()[0]
+            key = self._add(service, sender)
+            owner = self.items[key].bus_name if key in self.items else sender
+            if owner not in self._name_watches:
+                self._name_watches[owner] = Gio.bus_watch_name_on_connection(
+                    self.bus, owner, Gio.BusNameWatcherFlags.NONE, None,
+                    lambda *_a, o=owner: self._owner_gone(o))
+            self._emit("StatusNotifierItemRegistered", key)
+            self.changed()
+        elif method == "RegisterStatusNotifierHost":
+            self._emit("StatusNotifierHostRegistered")
+        invocation.return_value(None)
+
+    def _owner_gone(self, owner):
+        w = self._name_watches.pop(owner, None)
+        if w:
+            Gio.bus_unwatch_name(w)
+        for key in [k for k, it in self.items.items() if it.bus_name == owner]:
+            self._remove(key)
+            self._emit("StatusNotifierItemUnregistered", key)
+
+    def _get(self, _conn, _sender, _path, _iface, prop):
+        if prop == "RegisteredStatusNotifierItems":
+            return GLib.Variant("as", list(self.items))
+        if prop == "IsStatusNotifierHostRegistered":
+            return GLib.Variant("b", True)
+        if prop == "ProtocolVersion":
+            return GLib.Variant("i", 0)
+        return None
+
+
+class Slider(Gtk.Widget):
+    """Draws its child moved up by `t` of its height (0 = in place, 1 = out of sight)."""
+
+    def __init__(self, child):
+        super().__init__()
+        self.t = 0.0
+        self.child = child
+        child.set_parent(self)
+
+    def do_dispose(self):
+        if self.child is not None:
+            self.child.unparent()
+            self.child = None
+
+    def do_measure(self, orientation, for_size):
+        m = self.child.measure(orientation, for_size)
+        return m[0], m[1], -1, -1
+
+    def do_size_allocate(self, width, height, baseline):
+        self.child.allocate(width, height, baseline, None)
+
+    def do_snapshot(self, snap):
+        keep = Gdk.RGBA()  # never draw an empty frame (it would unmap the surface)
+        keep.parse("rgba(0,0,0,0.01)")
+        snap.append_color(keep, Graphene.Rect().init(0, 0, 1, 1))
+        if self.t >= 0.999:
+            return
+        snap.save()
+        snap.translate(Graphene.Point().init(0, -self.t * self.get_height()))
+        self.snapshot_child(self.child, snap)
+        snap.restore()
+
+
+class TopBar:
+    """A GNOME-style top bar for one screen."""
+    H = 32
+
+    def __init__(self, dock, monitor):
+        self.dock, self.monitor = dock, monitor
+        self.autohide = self.revealed = self.pointer_in = False
+        self.hide_t = 0.0
+        self._tick = self._last = self._hide_timer = self._dwell = None
+        self.popover = None
+        self.ws = None
+        self.app_item = None
+
+        win = self.win = Gtk.Window(application=dock, decorated=False)
+        win.add_css_class("flow-topbar")
+        Layer.init_for_window(win)
+        Layer.set_namespace(win, "flow-topbar")
+        Layer.set_layer(win, Layer.Layer.TOP)
+        Layer.set_monitor(win, monitor)
+        for edge in (Layer.Edge.TOP, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+            Layer.set_anchor(win, edge, True)
+        Layer.set_keyboard_mode(win, Layer.KeyboardMode.NONE)
+        Layer.set_exclusive_zone(win, self.H)
+
+        bar = Gtk.CenterBox()
+        bar.add_css_class("topbar")
+        bar.set_size_request(-1, self.H)
+
+        left = Gtk.Box(margin_start=4)
+        self.ws_box = Gtk.Box(valign=Gtk.Align.CENTER)
+        self.activities = self._button(child=self.ws_box)
+        self.activities.set_tooltip_text("Apps and workspaces")
+        self.activities.connect("clicked", lambda *_: dock.launchpad.toggle())
+        self._scroll(self.activities, self._on_ws_scroll)
+        left.append(self.activities)
+        self.app_icon = Gtk.Image(pixel_size=16)
+        self.app_label = Gtk.Label()
+        ab = Gtk.Box(spacing=8)
+        ab.append(self.app_icon)
+        ab.append(self.app_label)
+        self.app_btn = self._button(child=ab)
+        self.app_btn.connect("clicked", self._app_menu)
+        self.app_btn.set_visible(False)
+        left.append(self.app_btn)
+        bar.set_start_widget(left)
+
+        self.clock = self._button(label="")
+        self.clock.connect("clicked", self._calendar)
+        bar.set_center_widget(self.clock)
+
+        right = Gtk.Box(margin_end=4)
+        self.tray_box = Gtk.Box()
+        right.append(self.tray_box)
+        mb = Gtk.Box(spacing=6)
+        self.mode_img = Gtk.Image()
+        self.mode_label = Gtk.Label()
+        mb.append(self.mode_img)
+        mb.append(self.mode_label)
+        self.mode_btn = self._button(child=mb)
+        self.mode_btn.add_css_class("mode")
+        self.mode_btn.set_tooltip_text("Performance mode")
+        self.mode_btn.set_valign(Gtk.Align.CENTER)
+        self.mode_btn.connect("clicked", self._mode_menu)
+        right.append(self.mode_btn)
+        sysbox = Gtk.Box(spacing=12)
+        self.net_img, self.vol_img, self.bat_img = Gtk.Image(), Gtk.Image(), Gtk.Image()
+        for img in (self.net_img, self.vol_img, self.bat_img):
+            sysbox.append(img)
+        sysbox.append(Gtk.Image(icon_name="system-shutdown-symbolic"))
+        self.sys_btn = self._button(child=sysbox)
+        self.sys_btn.set_tooltip_text("Quick settings")
+        self.sys_btn.connect("clicked", lambda *_: dock.flow_ipc("control", "toggle"))
+        self._scroll(self.sys_btn, self._on_vol_scroll)
+        right.append(self.sys_btn)
+        bar.set_end_widget(right)
+
+        self.slider = Slider(bar)
+        win.set_child(self.slider)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._on_enter)
+        motion.connect("leave", self._on_leave)
+        win.add_controller(motion)
+        win.connect("realize", lambda *_: GLib.idle_add(self.update_input_region))
+        win.present()
+        self.update_clock()
+        self.update_status()
+        self.update_tray()
+        self.update_mode()
+
+    @staticmethod
+    def _button(**kw):
+        b = Gtk.Button(**kw)
+        b.add_css_class("tb")
+        b.set_focus_on_click(False)
+        return b
+
+    @staticmethod
+    def _scroll(widget, cb):
+        sc = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL
+                                           | Gtk.EventControllerScrollFlags.DISCRETE)
+        sc.connect("scroll", cb)
+        widget.add_controller(sc)
+
+    def destroy(self):
+        if self.popover is not None:
+            self.popover.popdown()
+        self.win.destroy()
+
+    # ---- contents
+    def update_clock(self):
+        now = GLib.DateTime.new_now_local()
+        fmt = "%b %-d  " + ("%H:%M" if self.dock.use24h() else "%-I:%M %p")
+        if self.dock.cfg.get("clock_weekday", True):
+            fmt = "%a " + fmt
+        text = now.format(fmt)
+        if self.clock.get_label() != text:
+            self.clock.set_label(text)
+
+    def update_mode(self):
+        mode = self.dock.flow_mode()
+        entry = next((m for m in FLOW_MODES if m[0] == mode), None)
+        self.mode_btn.set_visible(entry is not None and self.dock.cfg.get("show_mode", True))
+        if entry and self.mode_label.get_label() != entry[1]:
+            self.mode_label.set_label(entry[1])
+            self.mode_img.set_from_icon_name(entry[2])
+
+    def _mode_menu(self, btn):
+        current = self.dock.flow_mode()
+        stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        head = Gtk.Label(label="Performance mode", xalign=0, margin_start=6, margin_bottom=4)
+        head.add_css_class("heading")
+        rows.append(head)
+        pop = Gtk.Popover(child=stack)
+        pop.add_css_class("tb-pop")
+
+        def choose(name):
+            if name == "minimal":
+                stack.set_visible_child_name("confirm")
+                return
+            pop.popdown()
+            self.dock.set_flow_mode(name)
+
+        for name, label, icon, desc in FLOW_MODES:
+            g = Gtk.Grid(column_spacing=12)
+            g.attach(Gtk.Image(icon_name=icon, pixel_size=16, valign=Gtk.Align.CENTER), 0, 0, 1, 2)
+            t = Gtk.Label(label=label, xalign=0)
+            t.add_css_class("heading")
+            d = Gtk.Label(label=desc, xalign=0)
+            d.add_css_class("dim-label")
+            d.add_css_class("caption")
+            g.attach(t, 1, 0, 1, 1)
+            g.attach(d, 1, 1, 1, 1)
+            if name == current:
+                g.attach(Gtk.Image(icon_name="object-select-symbolic", hexpand=True, halign=Gtk.Align.END,
+                                   valign=Gtk.Align.CENTER), 2, 0, 1, 2)
+            b = Gtk.Button(child=g)
+            b.add_css_class("flat")
+            b.add_css_class("mode-row")
+            if name == current:
+                b.add_css_class("current")
+            b.connect("clicked", lambda *_a, n=name: choose(n))
+            rows.append(b)
+        stack.add_named(rows, "list")
+
+        confirm = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_start=6, margin_end=6)
+        q = Gtk.Label(label="Switch to Minimal?", xalign=0)
+        q.add_css_class("heading")
+        why = Gtk.Label(label="The desktop restarts as Flow's light desktop and your open apps close.\n"
+                              "Save your work first.", xalign=0, wrap=True, max_width_chars=40)
+        actions = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", lambda *_: stack.set_visible_child_name("list"))
+        go = Gtk.Button(label="Switch to Minimal")
+        go.add_css_class("destructive-action")
+        go.connect("clicked", lambda *_: (pop.popdown(), self.dock.set_flow_mode("minimal")))
+        actions.append(cancel)
+        actions.append(go)
+        for w in (q, why, actions):
+            confirm.append(w)
+        stack.add_named(confirm, "confirm")
+        self.popup(pop, btn)
+
+    def update_status(self):
+        st = self.dock.status
+        if st is None:
+            return
+        self.net_img.set_from_icon_name(st.net)
+        self.vol_img.set_from_icon_name(st.vol)
+        self.bat_img.set_visible(bool(st.bat))
+        if st.bat:
+            self.bat_img.set_from_icon_name(st.bat)
+
+    def update_tray(self):
+        while (c := self.tray_box.get_first_child()) is not None:
+            self.tray_box.remove(c)
+        tray = self.dock.tray
+        if tray is None:
+            return
+        scale = self.win.get_scale_factor()
+        for item in tray.ordered():
+            img = Gtk.Image(pixel_size=16)
+            p = item.paintable(self.dock.icon_theme, 16, scale)
+            if p is not None:
+                img.set_from_paintable(p)
+            b = self._button(child=img)
+            b.add_css_class("tray")
+            tip = item.props.get("ToolTip")
+            title = (tip[2] if isinstance(tip, tuple) and len(tip) > 2 and tip[2] else "") or item.props.get("Title") or ""
+            if title:
+                b.set_tooltip_text(title)
+            click = Gtk.GestureClick(button=0)
+            click.connect("released", lambda g, *_a, it=item, w=b: self._tray_click(g, it, w))
+            b.add_controller(click)
+            self.tray_box.append(b)
+
+    def _tray_click(self, gesture, item, widget):
+        btn = gesture.get_current_button()
+        if btn == 1:
+            item.activate(self, widget)
+        elif btn == 2:
+            item.activate(self, widget, "SecondaryActivate")
+        else:
+            item.menu(self, widget)
+
+    def update_app(self, it):
+        self.app_item = it
+        self.app_btn.set_visible(it is not None)
+        if it is None:
+            return
+        self.app_label.set_label(it.name)
+        p = self.dock.paintable_for(it, self.win.get_scale_factor())
+        if p is not None:
+            self.app_icon.set_from_paintable(p)
+
+    def update_ws(self, ws):
+        key = (ws.get("x", 0), ws.get("y", 0), ws.get("grid_width", 1), ws.get("grid_height", 1)) if ws else None
+        if key == self.ws:
+            return
+        self.ws = key
+        while (c := self.ws_box.get_first_child()) is not None:
+            self.ws_box.remove(c)
+        if key is None:
+            return
+        x, y, gw, gh = key
+        for i in range(gw * gh):
+            dot = Gtk.Box(valign=Gtk.Align.CENTER)
+            dot.add_css_class("ws-dot")
+            if i == y * gw + x:
+                dot.add_css_class("active")
+            self.ws_box.append(dot)
+
+    # ---- actions
+    def _on_ws_scroll(self, _c, _dx, dy):
+        if not self.ws:
+            return True
+        x, y, gw, gh = self.ws
+        i = max(0, min(gw * gh - 1, y * gw + x + (1 if dy > 0 else -1)))
+        out = self.dock.outputs.get(self.monitor.get_connector())
+        if out is not None:
+            self.dock.wf.call("vswitch/set-workspace", {"x": i % gw, "y": i // gw, "output-id": out["id"]})
+            self.dock.refresh()
+        return True
+
+    def _on_vol_scroll(self, _c, _dx, dy):
+        self.dock.flow_ipc("osd", "volume", "down" if dy > 0 else "up")
+        return True
+
+    def popup(self, pop, button):
+        """Show a popover from the bar; the bar takes the keyboard only while it is open."""
+        if self.popover is not None:
+            self.popover.popdown()
+        pop.set_has_arrow(False)
+        pop.set_parent(button)
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.ON_DEMAND)
+        button.add_css_class("open")
+        self.popover = pop
+
+        def closed(p):
+            button.remove_css_class("open")
+            if self.popover is p:
+                self.popover = None
+                Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
+                if self.autohide and not self.pointer_in:
+                    self._schedule_hide()
+            GLib.idle_add(p.unparent)
+        pop.connect("closed", closed)
+        pop.popup()
+
+    def _app_menu(self, btn):
+        it = self.app_item
+        if it is None:
+            return
+        menu, group = Gio.Menu(), Gio.SimpleActionGroup()
+
+        def add(name, label, cb):
+            a = Gio.SimpleAction.new(name, None)
+            a.connect("activate", lambda *_: cb())
+            group.add_action(a)
+            menu.append(label, "app." + name)
+        if it.info is not None:
+            add("new", "New Window", lambda: self.dock.launch(it))
+        add("quit", "Quit", lambda: self.dock.quit_app(it))
+        pop = Gtk.PopoverMenu.new_from_model(menu)
+        pop.insert_action_group("app", group)
+        self.popup(pop, btn)
+
+    def _calendar(self, btn):
+        now = GLib.DateTime.new_now_local()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        day = Gtk.Label(label=now.format("%A"), xalign=0)
+        day.add_css_class("dim-label")
+        date = Gtk.Label(label=now.format("%-d %B %Y"), xalign=0)
+        date.add_css_class("title-3")
+        box.append(day)
+        box.append(date)
+        box.append(Gtk.Calendar())
+        pop = Gtk.Popover(child=box)
+        pop.add_css_class("tb-pop")
+        notes = Gtk.Button(label="Notifications")
+        notes.connect("clicked", lambda *_: (pop.popdown(), self.dock.flow_ipc("notifications", "toggle")))
+        box.append(notes)
+        self.popup(pop, btn)
+
+    # ---- hide while a window is maximized
+    def hide_target(self):
+        return 1.0 if self.autohide and not self.revealed and self.popover is None else 0.0
+
+    def set_autohide(self, on):
+        if on == self.autohide:
+            return
+        self.autohide = on
+        if not on:
+            self.revealed = False
+        Layer.set_exclusive_zone(self.win, 0 if on else self.H)
+        self.animate()
+
+    def _on_enter(self, *_):
+        self.pointer_in = True
+        if self._hide_timer:
+            GLib.source_remove(self._hide_timer)
+            self._hide_timer = None
+        if self.autohide and not self.revealed and self._dwell is None:
+            # A short wait, so flinging the pointer to a window's top corner doesn't pop the bar.
+            self._dwell = GLib.timeout_add(250, self._reveal)
+
+    def _reveal(self):
+        self._dwell = None
+        if self.pointer_in:
+            self.revealed = True
+            self.animate()
+        return False
+
+    def _on_leave(self, *_):
+        self.pointer_in = False
+        if self._dwell:
+            GLib.source_remove(self._dwell)
+            self._dwell = None
+        if self.autohide and self.revealed:
+            self._schedule_hide()
+
+    def _schedule_hide(self):
+        if self._hide_timer:
+            GLib.source_remove(self._hide_timer)
+
+        def hide():
+            self._hide_timer = None
+            if not self.pointer_in and self.popover is None:
+                self.revealed = False
+                self.animate()
+            return False
+        self._hide_timer = GLib.timeout_add(600, hide)
+
+    def animate(self):
+        if self._tick is None:
+            self._last = None
+            self._tick = self.slider.add_tick_callback(self._on_tick)
+
+    def _on_tick(self, _w, clock):
+        now = clock.get_frame_time() / 1e6
+        dt = 1 / 60 if self._last is None else min(0.05, now - self._last)
+        self._last = now
+        target = self.hide_target()
+        done = abs(self.hide_t - target) <= 0.01
+        self.hide_t = target if done else self.hide_t + (target - self.hide_t) * min(1.0, dt * 14)
+        self.slider.t = self.hide_t
+        self.slider.queue_draw()
+        self.update_input_region()
+        if done:
+            self._tick = None
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def update_input_region(self):
+        surface = self.win.get_surface()
+        if surface is None:
+            return False
+        w = self.win.get_width()
+        if self.hide_t > 0.98 and not self.revealed:
+            m = min(160, w // 4)  # leave the corners to the window's own buttons
+            set_input_rect(surface, m, 0, w - 2 * m, 2)
+        else:
+            set_input_rect(surface, 0, 0, w, self.H)
+        return False
+
+
+class Dock(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.flowos.Dock",
+                         flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.cfg = load_config()
+        self.items = []
+        self.windows = {}
+        self.views = []
+        self.focus_order = []
+        self.wf = Wayfire()
+        self.dark = True
+        self._refresh_pending = False
+        self._paint_cache = {}
+        self.bars = {}            # Gdk.Monitor -> TopBar
+        self.status = None
+        self.tray = None
+        self.outputs = {}         # Wayfire outputs by connector name
+        self._geo = {}            # view id -> its last normal (not maximized) geometry
+        self._maxed = {}          # view id -> maximized or full screen at the last refresh
+        self._use24 = (None, True)
+
+    # ---- setup
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        Adw.init()
+        self.hold()
+        self.launchpad = Launchpad(self)
+        act = Gio.SimpleAction.new("launchpad", None)
+        act.connect("activate", lambda *_: self.launchpad.toggle())
+        self.add_action(act)
+        lp_css = Gtk.CssProvider()
+        lp_css.load_from_string(LAUNCHPAD_CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), lp_css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 15, lambda: (self.quit(), False)[1])
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, 2, lambda: (self.quit(), False)[1])
+        self.bind_super()
+        self.index = AppIndex()
+        self.icon_theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        self.apply_icon_theme()
+
+        css = Gtk.CssProvider()
+        css.load_from_string("window.flow-dock { background: none; box-shadow: none; }" + TOPBAR_CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        try:
+            self.iface = Gio.Settings.new("org.gnome.desktop.interface")
+            self.iface.connect("changed::color-scheme", lambda *_: self.update_style())
+        except Exception:  # noqa: BLE001 - schema missing
+            self.iface = None
+        self.update_style()
+
+        self.cfg_monitor = Gio.File.new_for_path(CONFIG_FILE).monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self.cfg_monitor.connect("changed", self._on_config_changed)
+        self.app_monitor = Gio.AppInfoMonitor.get()
+        self.app_monitor.connect("changed", lambda *_: (self.index.reload(), self.refresh()))
+        trash = Gio.File.new_for_path(os.path.join(GLib.get_user_data_dir(), "Trash/files"))
+        try:
+            self.trash_monitor = trash.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            self.trash_monitor.connect("changed", lambda *_: self.rebuild())
+        except GLib.Error:
+            pass
+
+        monitors = Gdk.Display.get_default().get_monitors()
+        monitors.connect("items-changed", lambda *_: self.sync_windows())
+        self.sync_windows()
+        self.wf.watch(self._on_wf_event)
+        self.refresh()
+        GLib.timeout_add_seconds(5, lambda: (self.refresh(), self.enforce(), True)[2])
+        GLib.timeout_add_seconds(1, self._tick_clock)
+        self._taskbar_tries = 0
+        GLib.timeout_add(1500, self._ensure_taskbar_state)
+
+    def do_activate(self):
+        pass
+
+    def do_shutdown(self):
+        set_super_command(self.wf, FLOW_SUPER_CMD)
+        Gtk.Application.do_shutdown(self)
+
+    def enforce(self):
+        """Flow rewrites Wayfire's settings now and then: keep our Super key and pointer."""
+        if self.cfg.get("super_launchpad", True):
+            set_super_command(self.wf, SUPER_CMD)
+        theme = self.cfg.get("cursor_theme")
+        if theme:
+            cur = (self.wf.call("wayfire/get-config-option", {"option": "input/cursor_theme"}) or {}).get("value")
+            if cur and cur != theme:
+                self.wf.call("wayfire/set-config-options", {"input/cursor_theme": theme,
+                                                            "input/cursor_size": str(self.cfg.get("cursor_size", 24))})
+
+    def bind_super(self):
+        """Super opens our Launchpad (or Flow's Start menu if the setting is off)."""
+        set_super_command(self.wf, SUPER_CMD if self.cfg.get("super_launchpad", True) else FLOW_SUPER_CMD)
+
+    def _ensure_taskbar_state(self):
+        """At sign-in the Flow shell may still be starting: wait for it, then hide its taskbar."""
+        self._taskbar_tries += 1
+        parts = flow_shell_parts()
+        if parts is None and self._taskbar_tries < 30:
+            return True
+        if parts is not None:
+            hidden = {p for p in ("taskbar", "bar") if p not in parts}
+            if hidden != replaced_parts(self.cfg):
+                self.sync_shell()
+        return False
+
+    def sync_shell(self):
+        """Hide (or bring back) the Flow shell parts our dock and top bar replace."""
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--hide-taskbar"],
+                         env=clean_env(), start_new_session=True)
+
+    def flow_ipc(self, *args):
+        subprocess.Popen(["flow-shell", "ipc", "call", *args], env=clean_env(), start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def use24h(self):
+        own = self.cfg.get("clock_24h")
+        return bool(self._flow_settings().get("use24h", True) if own is None else own)
+
+    def _tick_clock(self):
+        for bar in self.bars.values():
+            bar.update_clock()
+            bar.update_mode()
+        return True
+
+    def _flow_settings(self):
+        """Flow's shell settings (accent, mode, clock...), re-read only when the file changes."""
+        path = os.path.join(HOME, ".local/state/quickshell/by-shell/flowos/settings.json")
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return {}
+        if getattr(self, "_fs_cache", (None,))[0] != mtime:
+            try:
+                with open(path) as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                data = {}
+            self._fs_cache = (mtime, data if isinstance(data, dict) else {})
+        return self._fs_cache[1]
+
+    def flow_mode(self):
+        """Flow's current performance mode, from the file flow-mode keeps it in."""
+        path = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "flowos/mode")
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return self._flow_settings().get("perfMode", "normal")
+        if getattr(self, "_mode_cache", (None,))[0] != mtime:
+            try:
+                with open(path) as f:
+                    mode = f.read().strip() or "normal"
+            except OSError:
+                mode = "normal"
+            self._mode_cache = (mtime, mode)
+        return self._mode_cache[1]
+
+    def set_flow_mode(self, name):
+        env = clean_env()
+        parts = flow_shell_parts()
+        if parts:  # if flow-mode restarts the shell, keep our dock and bar in place of Flow's
+            env["FLOW_NATIVE_PARTS"] = " ".join(parts)
+        subprocess.Popen(_own_scope(["flow-mode", name]), env=env, start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _status_changed(self):
+        for bar in self.bars.values():
+            bar.update_status()
+
+    def _tray_changed(self):
+        if not getattr(self, "_tray_pending", False):
+            self._tray_pending = True
+
+            def run():
+                self._tray_pending = False
+                for bar in self.bars.values():
+                    bar.update_tray()
+                return False
+            GLib.timeout_add(60, run)
+
+    def apply_icon_theme(self):
+        name = self.cfg.get("icon_theme") or "WhiteSur-dark"
+        Gtk.Settings.get_default().set_property("gtk-icon-theme-name", name)
+        self._paint_cache.clear()
+
+    def update_style(self):
+        scheme = self.iface.get_string("color-scheme") if self.iface else "prefer-dark"
+        self.dark = scheme != "prefer-light"
+        if self.cfg.get("icon_theme", "").startswith("WhiteSur"):
+            want = "WhiteSur-dark" if self.dark else "WhiteSur"
+            if self.cfg.get("icon_theme") != want and self.cfg.get("icon_theme_follow", True):
+                self.cfg["icon_theme"] = want
+                self.apply_icon_theme()
+        for v in self.windows.values():
+            v[1].queue_draw()
+
+    def _on_config_changed(self, _m, _f, _o, event):
+        if event not in (Gio.FileMonitorEvent.CHANGES_DONE_HINT, Gio.FileMonitorEvent.CREATED):
+            return
+        old = self.cfg
+        self.cfg = load_config()
+        if self.cfg.get("icon_theme") != old.get("icon_theme"):
+            self.apply_icon_theme()
+        self.update_style()
+        if self.cfg.get("super_launchpad", True) != old.get("super_launchpad", True):
+            self.bind_super()
+        if self.cfg.get("top_bar", True) != old.get("top_bar", True):
+            self.sync_windows()
+        if replaced_parts(self.cfg) != replaced_parts(old):
+            self.sync_shell()
+        for win, view in self.windows.values():
+            Layer.set_exclusive_zone(win, 0 if view.autohide else view.exclusive_zone())
+            view.queue_resize()
+        self.rebuild()
+        self.update_autohide()
+        self._tick_clock()
+
+    # ---- windows, one per monitor
+    def sync_windows(self):
+        monitors = Gdk.Display.get_default().get_monitors()
+        current = [monitors.get_item(i) for i in range(monitors.get_n_items())]
+        for mon in list(self.windows):
+            if mon not in current:
+                self.windows.pop(mon)[0].destroy()
+        for mon in current:
+            if mon not in self.windows:
+                self.windows[mon] = self._make_window(mon)
+        want_bar = self.cfg.get("top_bar", True)
+        for mon in list(self.bars):
+            if mon not in current or not want_bar:
+                self.bars.pop(mon).destroy()
+        if want_bar:
+            if self.status is None:
+                self.status = Status(self._status_changed)
+            if self.tray is None:
+                self.tray = Tray(self._tray_changed)
+            for mon in current:
+                if mon not in self.bars:
+                    self.bars[mon] = TopBar(self, mon)
+            self.update_bars()
+            self.update_autohide()
+        elif self.tray is not None:
+            self.tray.close()  # give the tray back to Flow's own bar
+            self.tray = None
+
+    def _make_window(self, monitor):
+        win = Gtk.Window(application=self, decorated=False)
+        win.add_css_class("flow-dock")
+        view = DockView(self)
+        view.monitor = monitor
+        win.set_child(view)
+        Layer.init_for_window(win)
+        Layer.set_namespace(win, "flow-dock")
+        Layer.set_layer(win, Layer.Layer.TOP)
+        Layer.set_monitor(win, monitor)
+        for edge in (Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+            Layer.set_anchor(win, edge, True)
+        # The dock never takes the keyboard, so clicking it leaves your app focused.
+        Layer.set_keyboard_mode(win, Layer.KeyboardMode.NONE)
+        Layer.set_exclusive_zone(win, view.exclusive_zone())
+        win.connect("realize", lambda *_: GLib.idle_add(view.update_input_region))
+        win.present()
+        return win, view
+
+    # ---- model
+    def _on_wf_event(self, ev):
+        name = ev.get("event", "")
+        if name == "view-focused" and ev.get("view"):
+            vid = ev["view"].get("id")
+            if vid in self.focus_order:
+                self.focus_order.remove(vid)
+            self.focus_order.insert(0, vid)
+        self.refresh()
+
+    def refresh(self):
+        if not self._refresh_pending:
+            self._refresh_pending = True
+            GLib.timeout_add(40, self._do_refresh)
+
+    def _do_refresh(self):
+        self._refresh_pending = False
+        self.views = self.wf.views()
+        self._fix_restored_geometry()
+        for v in self.views:
+            if v.get("activated") and v["id"] not in self.focus_order[:1]:
+                if v["id"] in self.focus_order:
+                    self.focus_order.remove(v["id"])
+                self.focus_order.insert(0, v["id"])
+        self.rebuild()
+        self.update_autohide()
+        return False
+
+    def _fix_restored_geometry(self):
+        """When a maximized window is restored, Wayfire scales its old size by how much the screen's
+        free area changed meanwhile. Ours grows while the dock and bar are hidden, so put the
+        window back exactly as it was."""
+        seen = set()
+        for v in self.views:
+            vid = v["id"]
+            seen.add(vid)
+            g = v.get("geometry") or {}
+            maxed = v.get("tiled-edges") == 15 or bool(v.get("fullscreen"))
+            if not maxed and not v.get("minimized") and g:
+                saved = self._geo.get(vid)
+                if self._maxed.get(vid) and saved and (abs(g["width"] - saved["width"]) > 2
+                                                        or abs(g["height"] - saved["height"]) > 2):
+                    self.wf.call("window-rules/configure-view", {"id": vid, "geometry": saved})
+                    g = saved
+                self._geo[vid] = {k: int(g[k]) for k in ("x", "y", "width", "height")}
+            if not v.get("minimized"):
+                self._maxed[vid] = maxed
+        for d in (self._geo, self._maxed):
+            for k in [k for k in d if k not in seen]:
+                del d[k]
+
+    def update_autohide(self):
+        """Hide the dock on screens showing a maximized or full-screen window."""
+        on = self.cfg.get("hide_on_maximize", True)
+        outputs = {}
+        for o in self.wf.call("window-rules/list-outputs") or []:
+            if isinstance(o, dict):
+                outputs[o.get("name")] = o
+        self.outputs = outputs
+        busy = set()
+        for v in self.views:
+            if v.get("minimized") or not (v.get("tiled-edges") == 15 or v.get("fullscreen")):
+                continue
+            out = outputs.get(v.get("output-name"))
+            if not out:
+                continue
+            g, og = v.get("geometry", {}), out.get("geometry", {})
+            # Only windows on the workspace being shown (others sit off-screen).
+            if g.get("x", 0) < og.get("width", 0) and g.get("x", 0) + g.get("width", 0) > 0 \
+                    and g.get("y", 0) < og.get("height", 0) and g.get("y", 0) + g.get("height", 0) > 0:
+                busy.add(v.get("output-name"))
+        for mon, (_win, view) in self.windows.items():
+            view.set_autohide(on and mon.get_connector() in busy)
+        for mon, bar in self.bars.items():
+            bar.set_autohide(on and mon.get_connector() in busy)
+            out = outputs.get(mon.get_connector())
+            bar.update_ws(out.get("workspace") if out else None)
+
+    def _app_item(self, did):
+        info = self.index.infos.get(did)
+        if info is None:
+            return None
+        names, gicon = [], info.get_icon()
+        if isinstance(gicon, Gio.FileIcon):
+            path = gicon.get_file().get_path() or ""
+            if not os.path.exists(path):
+                # A broken icon path in the app's .desktop file: try the file's name as a theme icon.
+                stem = os.path.splitext(os.path.basename(path))[0]
+                names = ICON_ALIASES.get(stem, []) + [stem, did, "application-x-executable"]
+                gicon = None
+        if isinstance(gicon, Gio.ThemedIcon):
+            for n in gicon.get_names():
+                names += ICON_ALIASES.get(n, []) + [n]
+            gicon = None
+        return Item("app", did, info.get_display_name() or info.get_name(), info, names, gicon)
+
+    def rebuild(self):
+        items = []
+        by_key = {}
+        if self.cfg.get("show_launchpad", True):
+            items.append(Item("launchpad", "launchpad", "Apps", icon_names=["view-app-grid", "pop-cosmic-launcher", "view-app-grid-symbolic"]))
+            items.append(Item("sep", "sep1"))
+        for did in self.cfg.get("pinned", []):
+            it = self._app_item(did)
+            if it and did not in by_key:
+                it.pinned = True
+                items.append(it)
+                by_key[did] = it
+        extra = []
+        for v in sorted(self.views, key=lambda v: v.get("id", 0)):
+            did = self.index.match(v.get("app-id"))
+            key = did or "raw:" + (v.get("app-id") or "?")
+            it = by_key.get(key)
+            if it is None:
+                it = self._app_item(did) if did else None
+                if it is None:
+                    aid = v.get("app-id") or "application-x-executable"
+                    it = Item("app", key, v.get("title") or aid, None, [aid, aid.lower(), "application-x-executable"])
+                by_key[key] = it
+                extra.append(it)
+            it.views.append(v)
+        if extra:
+            items.append(Item("sep", "sep2"))
+            items += extra
+        if self.cfg.get("show_trash", True):
+            items.append(Item("sep", "sep3"))
+            full = bool(os.listdir(os.path.join(GLib.get_user_data_dir(), "Trash/files"))) \
+                if os.path.isdir(os.path.join(GLib.get_user_data_dir(), "Trash/files")) else False
+            items.append(Item("trash", "trash", "Trash",
+                              icon_names=["user-trash-full" if full else "user-trash"]))
+        # Keep animation state across rebuilds.
+        old = {it.key: it for it in self.items}
+        for it in items:
+            prev = old.get(it.key)
+            if prev is not None:
+                it.bounce_until = prev.bounce_until if not it.views else 0.0
+        for win, view in self.windows.values():
+            if view.hovered is not None:
+                view.hovered = next((i for i in items if i.key == view.hovered.key), None)
+            if view.drag:
+                view.drag["item"] = next((i for i in items if i.key == view.drag["item"].key),
+                                         view.drag["item"])
+        self.items = items
+        self.update_bars()
+        for win, view in self.windows.values():
+            view.apply_demo()
+            view.animate()
+            view.queue_draw()
+
+    def update_bars(self):
+        focused = next((it for it in self.items if it.kind == "app"
+                        and any(v.get("activated") and not v.get("minimized") for v in it.views)), None)
+        for bar in self.bars.values():
+            bar.update_app(focused)
+
+    def paintable_for(self, it, scale):
+        key = (tuple(it.icon_names), id(it.gicon) if it.gicon else None, scale)
+        if key in self._paint_cache:
+            return self._paint_cache[key]
+        p = None
+        size = 128
+        if it.gicon is not None:
+            p = self.icon_theme.lookup_by_gicon(it.gicon, size, scale, Gtk.TextDirection.NONE, 0)
+        else:
+            name = next((n for n in it.icon_names if self.icon_theme.has_icon(n)), None)
+            p = self.icon_theme.lookup_icon(name or "application-x-executable", None, size, scale,
+                                            Gtk.TextDirection.NONE, 0)
+        self._paint_cache[key] = p
+        return p
+
+    # ---- actions
+    def launch(self, it):
+        if it.info is None:
+            return
+        ctx = Gdk.Display.get_default().get_app_launch_context()
+        for var in ENV_VARS + ("FLOW_DOCK_ENV",):
+            ctx.unsetenv(var)
+        for var in ENV_VARS:
+            orig = os.environ.get("FLOW_DOCK_ORIG_" + var)
+            if orig:
+                ctx.setenv(var, orig)
+        try:
+            it.info.launch([], ctx)
+            if not it.views:
+                it.bounce_until = time.monotonic() + 2.0
+                for _w, view in self.windows.values():
+                    view.animate()
+        except GLib.Error as e:
+            print("flow-dock: could not open", it.key, e.message, file=sys.stderr)
+
+    def spawn(self, argv):
+        subprocess.Popen(argv, env=clean_env(), start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def activate_item(self, it):
+        if it.kind == "launchpad":
+            self.launchpad.toggle()
+            return
+        if it.kind == "trash":
+            self.spawn(["gio", "open", "trash:///"])
+            return
+        if not it.views:
+            self.launch(it)
+            return
+        order = {vid: i for i, vid in enumerate(self.focus_order)}
+        views = sorted(it.views, key=lambda v: order.get(v["id"], 1 << 30))
+        active = [v for v in views if v.get("activated")]
+        if active:
+            if len(views) > 1:
+                self.focus(views[-1])          # cycle through the app's windows
+            else:
+                self.wf.call("wm-actions/set-minimized", {"view_id": active[0]["id"], "state": True})
+        else:
+            for v in views:
+                if v.get("minimized"):
+                    self.wf.call("wm-actions/set-minimized", {"view_id": v["id"], "state": False})
+            self.focus(views[0])
+        self.refresh()
+
+    def focus(self, v):
+        if v.get("minimized"):
+            self.wf.call("wm-actions/set-minimized", {"view_id": v["id"], "state": False})
+        self.wf.call("window-rules/focus-view", {"id": v["id"]})
+
+    def quit_app(self, it):
+        for v in it.views:
+            self.wf.call("window-rules/close-view", {"id": v["id"]})
+
+    def set_pinned(self, it, pinned):
+        pins = [p for p in self.cfg.get("pinned", []) if p != it.key]
+        if pinned:
+            pins.append(it.key)
+        self.cfg["pinned"] = pins
+        save_config(self.cfg)
+        self.rebuild()
+
+    def drag_to(self, view, it, x):
+        pins = list(self.cfg.get("pinned", []))
+        if it.key not in pins:
+            return
+        pinned_items = [i for i in self.items if i.pinned]
+        target = min(range(len(pinned_items)), key=lambda j: abs(view.g(pinned_items[j]).rest_center - x))
+        keys = [i.key for i in pinned_items]
+        if keys[target] == it.key or it.key not in keys:
+            return
+        keys.remove(it.key)
+        keys.insert(target, it.key)
+        pins = keys + [p for p in pins if p not in keys]
+        self.cfg["pinned"] = pins
+        self.rebuild()
+
+    def save_pins(self):
+        save_config(self.cfg)
+
+    def show_menu(self, view, it):
+        menu = Gio.Menu()
+        group = Gio.SimpleActionGroup()
+
+        def add(label, cb):
+            name = "a%d" % menu.get_n_items()
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", lambda *_: cb())
+            group.add_action(act)
+            menu.append(label, "dock." + name)
+
+        if it.kind == "app":
+            if it.info is not None:
+                add("New Window", lambda: self.launch(it))
+                if it.pinned:
+                    add("Remove from Dock", lambda: self.set_pinned(it, False))
+                else:
+                    add("Keep in Dock", lambda: self.set_pinned(it, True))
+            if it.views:
+                add("Quit", lambda: self.quit_app(it))
+        elif it.kind == "trash":
+            add("Open", lambda: self.activate_item(it))
+        elif it.kind == "launchpad":
+            add("Open Apps", lambda: self.activate_item(it))
+        add("Dock Settings…", lambda: self.spawn([os.path.join(HOME, ".local/bin/flow-appearance")]))
+
+        pop = Gtk.PopoverMenu.new_from_model(menu)
+        pop.insert_action_group("dock", group)
+        pop.set_parent(view)
+        pop.set_has_arrow(True)
+        pop.set_position(Gtk.PositionType.TOP)
+        st = view.g(it)
+        top = view.get_height() - view.GAP_BOTTOM - view.PAD - st.size
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(st.x), int(top), int(st.size), int(st.size)
+        pop.set_pointing_to(rect)
+        # Let the menu take the keyboard (arrows, Enter, Esc) only while it is open.
+        win = view.get_root()
+        Layer.set_keyboard_mode(win, Layer.KeyboardMode.ON_DEMAND)
+        pop.connect("closed", lambda p: (Layer.set_keyboard_mode(win, Layer.KeyboardMode.NONE),
+                                         GLib.idle_add(p.unparent)))
+        pop.popup()
+
+
+if __name__ == "__main__":
+    if not Layer.is_supported():
+        print("flow-dock: this desktop has no layer-shell support", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(Dock().run([sys.argv[0]]))
