@@ -19,6 +19,10 @@ if [ "$1" = "--uninstall" ]; then
   rm -f "$BIN/flow-dock" "$BIN/flow-appearance" "$APPS/org.flowos.Appearance.desktop" \
         "$ICONS/hicolor/scalable/apps/org.flowos.Appearance.svg" "$HOME/.config/autostart/flow-dock.desktop" \
         "$HOME/.config/autostart/flow-appearance-login.desktop"
+  # The pointer override (a "FlowOS-Cursors" theme in the home folder), only if Appearance wrote it.
+  if head -1 "$ICONS/FlowOS-Cursors/index.theme" 2>/dev/null | grep -q "^# Written by Flow Appearance"; then
+    rm -rf "$ICONS/FlowOS-Cursors"
+  fi
   echo "Removed. Flow's look, top bar, taskbar, Super key and pointer are back."
   echo "(WhiteSur icons and the macOS/We10XOS pointers stay in $ICONS; delete them if you like.)"
   exit 0
@@ -71,6 +75,9 @@ mkdir -p "$APPS"
 sed "s|^Exec=.*|Exec=$BIN/flow-appearance|" "$here/org.flowos.Appearance.desktop" > "$APPS/org.flowos.Appearance.desktop"
 gtk-update-icon-cache -q -t "$ICONS/hicolor" 2>/dev/null || true
 update-desktop-database "$APPS" 2>/dev/null || true
+
+# A pointer picked earlier: (re)apply it, so it also shows from the start of the next session.
+[ -f "$HOME/.config/autostart/flow-appearance-login.desktop" ] && python3 "$BIN/flow-appearance" --login || true
 
 # A dock that is already running switches to the new version now, not at the next sign-in.
 old="$(pgrep -f "python3 $BIN/flow-dock\$" || true)"

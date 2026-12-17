@@ -85,6 +85,11 @@ downloaded icon and pointer themes stay in `~/.local/share/icons`; delete them i
   *GNOME with Mac dock* in Appearance again to fix it. Switching modes in Appearance is safe.
 - Flow's own window frames (for apps that don't draw their own title bar) keep their Windows-style
   buttons. The Window buttons setting affects GTK and libadwaita apps.
+- If your graphics driver fails (for example when an NVIDIA PC wakes from sleep), Flow starts its
+  light desktop with "basic display", where the CPU draws the screen. The dock then turns
+  magnification off and the Launchpad appears without its fade, to stay responsive. Window dots,
+  hide on maximize and workspaces need Flow's normal Wayfire desktop.
+- In Flow's light desktop the Large pointer size doesn't apply; the pointer style does.
 
 ## How it works
 
@@ -99,8 +104,12 @@ downloaded icon and pointer themes stay in `~/.local/share/icons`; delete them i
 - Super: the dock points the `<super>` entry of Wayfire's `command/bindings` at the Launchpad, over
   D-Bus (`org.flowos.Dock`, action `launchpad`). If the dock isn't running, Super falls back to
   Flow's Start menu.
-- Pointer: set live through Wayfire's `input/cursor_theme`, plus gsettings and GTK's settings.ini.
-  Flow resets Wayfire's settings at each sign-in, so `flow-appearance --login` puts your pointer back.
+- Pointer: Flow tells every program (its light desktop, its shell, Xwayland apps like Steam) to use
+  the pointer theme `FlowOS-Cursors`. Appearance puts a theme of that name in
+  `~/.local/share/icons` that points at the pointer you picked, and home-folder themes come first,
+  so your pointer shows from the start of each session. It's also set live through Wayfire's
+  `input/cursor_theme`, gsettings and GTK's settings.ini. Picking Flow's pointer, or uninstalling,
+  removes it.
 - When a maximized window is restored, Wayfire scales it by how much the free screen area changed.
   Hiding the dock and bar changes that, so the dock puts restored windows back at their exact size.
 - Settings live in `~/.config/flow-dock/config.json`, and the dock reloads them live. The GNOME look

@@ -27,6 +27,11 @@ LIB = os.path.join(BASE, "lib")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "flow-dock")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 ENV_VARS = ("LD_PRELOAD", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH")
+# Flow falls back to drawing the screen with the CPU when the graphics driver fails ("basic
+# display"). Then every animated or see-through pixel is slow, so the dock keeps it simple:
+# no magnification, and a solid Launchpad that appears without a fade.
+SOFTWARE_GFX = (os.environ.get("LIBGL_ALWAYS_SOFTWARE") == "1"
+                or os.environ.get("WLR_RENDERER") == "pixman")
 
 DEFAULTS = {
     "pinned": ["flow-files", "flow-browser", "flow-store", "flow-notepad",
@@ -429,7 +434,7 @@ class DockView(Gtk.Widget):
 
     @property
     def mag(self):
-        return max(1.0, float(self.dock.cfg["magnification"]))
+        return 1.0 if SOFTWARE_GFX else max(1.0, float(self.dock.cfg["magnification"]))
 
     def spacing(self):
         return max(4.0, self.base * 0.12)
@@ -743,6 +748,7 @@ FLOW_SUPER_CMD = "flow-shell ipc call start toggle"
 
 LAUNCHPAD_CSS = """
 window.flow-launchpad { background: rgba(14, 14, 20, 0.58); }
+window.flow-launchpad.solid { background: rgb(22, 22, 28); }
 .lp-search { min-width: 440px; min-height: 40px; border-radius: 20px; padding: 0 14px;
              background: rgba(255, 255, 255, 0.14); color: white; font-size: 12pt;
              border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: none; outline: none; }
@@ -824,6 +830,11 @@ class Launchpad:
     def _fade(self, to, done=None):
         if self.anim is not None:
             self.anim.skip()
+        if SOFTWARE_GFX:
+            self.win.set_opacity(to)
+            if done:
+                done()
+            return
         target = Adw.PropertyAnimationTarget.new(self.win, "opacity")
         self.anim = Adw.TimedAnimation.new(self.win, self.win.get_opacity(), to, 140, target)
         self.anim.set_easing(Adw.Easing.EASE_OUT_CUBIC)
@@ -836,6 +847,8 @@ class Launchpad:
         self.monitor = monitor
         win = Gtk.Window(application=self.dock, decorated=False)
         win.add_css_class("flow-launchpad")
+        if SOFTWARE_GFX:
+            win.add_css_class("solid")
         Layer.init_for_window(win)
         Layer.set_namespace(win, "flow-launchpad")
         Layer.set_layer(win, Layer.Layer.OVERLAY)
