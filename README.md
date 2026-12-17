@@ -86,8 +86,8 @@ downloaded icon and pointer themes stay in `~/.local/share/icons`; delete them i
 - Flow's own window frames (for apps that don't draw their own title bar) keep their Windows-style
   buttons. The Window buttons setting affects GTK and libadwaita apps.
 - If your graphics driver fails (for example when an NVIDIA PC wakes from sleep), Flow starts its
-  light desktop with "basic display", where the CPU draws the screen. The dock then turns
-  magnification off and the Launchpad appears without its fade, to stay responsive. Window dots,
+  light desktop with "basic display", where the CPU draws the screen. The Launchpad then
+  appears on a solid background without its fade, to stay responsive. Window dots,
   hide on maximize and workspaces need Flow's normal Wayfire desktop.
 - In Flow's light desktop the Large pointer size doesn't apply; the pointer style does.
 
