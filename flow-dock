@@ -28,10 +28,15 @@ CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, "
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 ENV_VARS = ("LD_PRELOAD", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH")
 # Flow falls back to drawing the screen with the CPU when the graphics driver fails ("basic
-# display"). Then every see-through full-screen pixel is slow, so the Launchpad is solid and
-# appears without a fade. (Magnification stays: the dock is small enough to animate.)
+# display"). Then every see-through pixel is slow for the desktop to redraw, so the dock's panel
+# and the Launchpad are solid, the Launchpad appears without a fade, and the dock animates at
+# up to 60 frames a second. (Magnification stays.)
 SOFTWARE_GFX = (os.environ.get("LIBGL_ALWAYS_SOFTWARE") == "1"
                 or os.environ.get("WLR_RENDERER") == "pixman")
+if SOFTWARE_GFX and "GSK_RENDERER" not in os.environ:
+    # GTK's GL renderer would run on a CPU stand-in for the GPU; its plain CPU renderer is ~4x cheaper.
+    os.environ["GSK_RENDERER"] = "cairo"
+    ENV_VARS += ("GSK_RENDERER",)  # not passed on to apps the dock opens
 
 DEFAULTS = {
     "pinned": ["flow-files", "flow-browser", "flow-store", "flow-notepad",
@@ -445,6 +450,19 @@ class DockView(Gtk.Widget):
     def surface_height(self):
         return int(self.GAP_BOTTOM + self.PAD + self.base * self.mag + self.base * 0.4 + self.LABEL_H)
 
+    def surface_width(self):
+        """Only as wide as the dock can get when magnified (plus room for a name bubble), so the
+        desktop blends far fewer pixels each frame. While hidden over a maximized window, the full
+        width, so the pointer can bring it back anywhere along the bottom edge."""
+        full = self.monitor.get_geometry().width if self.monitor is not None else 0
+        if self.autohide and full:
+            return full
+        items = self.dock.items
+        rest = sum(self.item_width(it, 1.0) for it in items) + self.spacing() * max(0, len(items) - 1)
+        grow = self.base * (self.mag - 1) * 2.6  # how far magnified icons push out on one side
+        w = int(rest + 2 * grow + 2 * self.PAD + 240)
+        return min(w, full) if full else w
+
     def exclusive_zone(self):
         return int(self.GAP_BOTTOM + self.rest_panel_height())
 
@@ -498,6 +516,8 @@ class DockView(Gtk.Widget):
 
     def _on_tick(self, _w, clock):
         now = clock.get_frame_time() / 1e6
+        if SOFTWARE_GFX and self._last_frame is not None and now - self._last_frame < 1 / 62:
+            return GLib.SOURCE_CONTINUE  # basic display: at most ~60 frames a second
         dt = 1 / 60 if self._last_frame is None else min(0.05, now - self._last_frame)
         self._last_frame = now
         moving = False
@@ -531,6 +551,7 @@ class DockView(Gtk.Widget):
         if on == self.autohide:
             return
         self.autohide = on
+        self.queue_resize()
         if not on:
             self.revealed = False
         win = self.get_root()
@@ -590,7 +611,10 @@ class DockView(Gtk.Widget):
         rr = Gsk.RoundedRect()
         rr.init_from_rect(Graphene.Rect().init(left, panel_y, right - left, panel_h), radius)
         bg = Gdk.RGBA()
-        bg.parse("rgba(28,28,32,0.42)" if dark else "rgba(246,246,248,0.55)")
+        if SOFTWARE_GFX:  # solid: the desktop then skips redrawing the wallpaper behind it
+            bg.parse("rgb(38,38,44)" if dark else "rgb(240,240,244)")
+        else:
+            bg.parse("rgba(28,28,32,0.42)" if dark else "rgba(246,246,248,0.55)")
         snap.push_rounded_clip(rr)
         snap.append_color(bg, rr.bounds)
         snap.pop()
@@ -662,6 +686,22 @@ class DockView(Gtk.Widget):
         GLib.idle_add(self.update_input_region)
 
     def apply_demo(self):
+        sweep = os.environ.get("FLOW_DOCK_DEMO_SWEEP")
+        if sweep and not getattr(self, "_sweep", None) and self.dock.items and self.get_width() > 0 \
+                and sweep in ("1", self.monitor.get_connector() if self.monitor else None):
+            # Testing aid: sweep a fake pointer along the dock and print the frame rate reached.
+            self._sweep = [time.monotonic(), 0]
+            def step(_w, clock):
+                t = time.monotonic() - self._sweep[0]
+                left, right = self.layout()
+                self.pointer_x = left + (right - left) * (0.5 + 0.45 * math.sin(t * 2.5))
+                self.hovered = self.item_at(self.pointer_x, self.get_height() - 20)
+                self.animate()
+                self._sweep[1] += 1
+                if t >= 1 and int(t) != int(t - 1 / 30):
+                    print("sweep fps %.0f size %dx%d" % (clock.get_fps(), self.get_width(), self.get_height()), flush=True)
+                return GLib.SOURCE_CONTINUE
+            self.add_tick_callback(step)
         demo = os.environ.get("FLOW_DOCK_DEMO_POINTER")  # testing aid: fake a hover at this x
         if demo and self.dock.items and self.get_width() > 0:
             self.pointer_x = self.get_width() * float(demo)
@@ -674,7 +714,8 @@ class DockView(Gtk.Widget):
         if orientation == Gtk.Orientation.VERTICAL:
             h = self.surface_height()
             return h, h, -1, -1
-        return 0, 0, -1, -1
+        w = self.surface_width()
+        return w, w, -1, -1
 
     # ---- input
     def item_at(self, x, y):
@@ -2177,8 +2218,7 @@ class Dock(Gtk.Application):
         Layer.set_namespace(win, "flow-dock")
         Layer.set_layer(win, Layer.Layer.TOP)
         Layer.set_monitor(win, monitor)
-        for edge in (Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
-            Layer.set_anchor(win, edge, True)
+        Layer.set_anchor(win, Layer.Edge.BOTTOM, True)  # centred; as wide as surface_width()
         # The dock never takes the keyboard, so clicking it leaves your app focused.
         Layer.set_keyboard_mode(win, Layer.KeyboardMode.NONE)
         Layer.set_exclusive_zone(win, view.exclusive_zone())
@@ -2329,6 +2369,9 @@ class Dock(Gtk.Application):
                 view.drag["item"] = next((i for i in items if i.key == view.drag["item"].key),
                                          view.drag["item"])
         self.items = items
+        for win, view in self.windows.values():
+            if view.get_width() and view.surface_width() != view.get_width():
+                view.queue_resize()
         self.update_bars()
         for win, view in self.windows.values():
             view.apply_demo()
