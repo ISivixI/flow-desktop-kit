@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs the Flow OS desktop kit for the current user: the Appearance app, and the
+# Installs the Flow OS desktop kit for the current user: the Appearance app, Installed Apps, and the
 # Mac-style dock with its Launchpad and GNOME-style top bar. Nothing outside your home
 # folder is changed.
 #   ./install.sh              install (downloads WhiteSur icons and gtk4-layer-shell if missing)
@@ -16,9 +16,11 @@ if [ "$1" = "--uninstall" ]; then
   [ -x "$BIN/flow-appearance" ] && python3 "$BIN/flow-appearance" --apply flow || true
   # Wait until Flow's shell has its top bar and taskbar again before the dock is removed.
   [ -x "$BIN/flow-dock" ] && python3 "$BIN/flow-dock" --show-taskbar || true
-  rm -f "$BIN/flow-dock" "$BIN/flow-appearance" "$APPS/org.flowos.Appearance.desktop" \
-        "$ICONS/hicolor/scalable/apps/org.flowos.Appearance.svg" "$HOME/.config/autostart/flow-dock.desktop" \
+  rm -f "$BIN/flow-dock" "$BIN/flow-appearance" "$BIN/flow-apps" "$APPS/org.flowos.Appearance.desktop" \
+        "$APPS/org.flowos.InstalledApps.desktop" "$ICONS/hicolor/scalable/apps/org.flowos.Appearance.svg" \
+        "$ICONS/hicolor/scalable/apps/org.flowos.InstalledApps.svg" "$HOME/.config/autostart/flow-dock.desktop" \
         "$HOME/.config/autostart/flow-appearance-login.desktop"
+  rm -rf "$HOME/.local/share/flow-desktop-kit"
   # The pointer override (a "FlowOS-Cursors" theme in the home folder), only if Appearance wrote it.
   if head -1 "$ICONS/FlowOS-Cursors/index.theme" 2>/dev/null | grep -q "^# Written by Flow Appearance"; then
     rm -rf "$ICONS/FlowOS-Cursors"
@@ -70,9 +72,14 @@ fi
 
 install -Dm755 "$here/flow-dock" "$BIN/flow-dock"
 install -Dm755 "$here/flow-appearance" "$BIN/flow-appearance"
+install -Dm755 "$here/flow-apps" "$BIN/flow-apps"
 install -Dm644 "$here/org.flowos.Appearance.svg" "$ICONS/hicolor/scalable/apps/org.flowos.Appearance.svg"
+install -Dm644 "$here/org.flowos.InstalledApps.svg" "$ICONS/hicolor/scalable/apps/org.flowos.InstalledApps.svg"
+# A copy of this script, so Installed Apps can uninstall the kit.
+install -Dm755 "$here/install.sh" "$HOME/.local/share/flow-desktop-kit/install.sh"
 mkdir -p "$APPS"
 sed "s|^Exec=.*|Exec=$BIN/flow-appearance|" "$here/org.flowos.Appearance.desktop" > "$APPS/org.flowos.Appearance.desktop"
+sed "s|^Exec=.*|Exec=$BIN/flow-apps|" "$here/org.flowos.InstalledApps.desktop" > "$APPS/org.flowos.InstalledApps.desktop"
 gtk-update-icon-cache -q -t "$ICONS/hicolor" 2>/dev/null || true
 update-desktop-database "$APPS" 2>/dev/null || true
 

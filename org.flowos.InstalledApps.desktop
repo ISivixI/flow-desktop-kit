@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Installed Apps
+Comment=See every app on this PC and uninstall the ones you don't need
+Exec=flow-apps
+Icon=org.flowos.InstalledApps
+Categories=Settings;System;PackageManager;
+Keywords=uninstall;remove;delete;apps;programs;flatpak;installed;manage;
+StartupWMClass=org.flowos.InstalledApps
+StartupNotify=true

@@ -26,6 +26,19 @@ the Super key, and one simple **Appearance** app to set it all up, or to put Flo
 - **Hide on maximize**: maximize a window and the dock and top bar slide away. Push the pointer to
   the bottom edge for the dock, or rest it at the top edge for the bar.
 - **Pointers**: Flow, GNOME, macOS or Windows-style, in Normal or Large.
+- **Installed Apps**: every app on the PC in one list, with search, sizes, Open and **Uninstall**.
+  Uninstall always asks first and uses the right tool for each kind of app:
+
+  | Kind of app | How it's removed |
+  | --- | --- |
+  | Flatpak | `flatpak uninstall`. Deleting its settings and data is a separate, opt-in tick box that shows how much space they use. |
+  | Velotic Store Essentials, makers' installers | Flow's own `flow-store-helper remove` (asks for your password when needed) |
+  | Android apps | Flow's `flow-android-remove` |
+  | Windows programs | Their own uninstaller, via `flow-exe --uninstaller` |
+  | Small apps in your home folder | Menu entry and program moved to the Trash, so you can restore them |
+  | This kit | Its own uninstaller |
+
+  Apps that came with Flow OS are listed too, but have no Uninstall button: Flow needs some of them.
 
 ![Dock and top bar settings](docs/appearance-dock-topbar.png)
 
@@ -45,6 +58,8 @@ libadwaita) comes with Flow.
    ```
 
 3. Open **Appearance** from the Start menu and pick **GNOME with Mac dock**.
+
+Installed Apps also appears in the Start menu.
 
 The installer only writes to your home folder and never asks for a password. If they're missing it
 downloads:

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5b8cff"/>
+      <stop offset="1" stop-color="#3a52d8"/>
+    </linearGradient>
+    <linearGradient id="badge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff6b5e"/>
+      <stop offset="1" stop-color="#e0352b"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="2"/>
+  <rect x="28" y="28" width="30" height="30" rx="9" fill="#ffffff"/>
+  <rect x="70" y="28" width="30" height="30" rx="9" fill="#ffffff" fill-opacity="0.85"/>
+  <rect x="28" y="70" width="30" height="30" rx="9" fill="#ffffff" fill-opacity="0.85"/>
+  <rect x="70" y="70" width="30" height="30" rx="9" fill="#ffffff" fill-opacity="0.35"/>
+  <circle cx="92" cy="92" r="22" fill="url(#badge)" stroke="#ffffff" stroke-width="4"/>
+  <rect x="81" y="89" width="22" height="6" rx="3" fill="#ffffff"/>
+</svg>

@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""Installed Apps: every app on Flow OS, and an easy, safe way to uninstall the ones you added.
+GTK 4 + libadwaita.
+
+Each kind of app is removed by the tool made for it:
+  Flatpak apps                  flatpak uninstall (optionally with their settings and data)
+  Store Essentials / makers'    flow-store-helper remove (Flow's store; asks for the password itself)
+  Android apps                  flow-android-remove
+  Windows programs              their own uninstallers (flow-exe --uninstaller)
+  Small apps in your home       moved to the Trash (menu entry and program), so they can come back
+  Flow Desktop Kit              its own uninstaller
+Apps that came with Flow OS are listed but can't be uninstalled here.
+
+FLOW_APPS_DRY_RUN=1 prints what Uninstall would run instead of running it (for testing).
+"""
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
+
+APP_ID = "org.flowos.InstalledApps"
+DRY_RUN = os.environ.get("FLOW_APPS_DRY_RUN") == "1"
+HOME = os.path.expanduser("~")
+DATA = GLib.get_user_data_dir()
+LOCAL_APPS = os.path.join(DATA, "applications")
+LOCAL_BIN = os.path.join(HOME, ".local/bin")
+KIT_UNINSTALLER = os.path.join(DATA, "flow-desktop-kit", "install.sh")
+KIT_DESKTOP = {"org.flowos.Appearance.desktop", "org.flowos.InstalledApps.desktop"}
+
+CSS = """
+.app-icon { -gtk-icon-size: 40px; }
+row.app-row { padding-top: 4px; padding-bottom: 4px; }
+.kind-pill { font-size: 9pt; font-weight: 600; padding: 1px 8px; border-radius: 99px;
+             background: alpha(currentColor, 0.08); color: alpha(currentColor, 0.75); }
+.summary { font-size: 10.5pt; }
+"""
+
+
+class AppEntry:
+    """One app in the list."""
+
+    def __init__(self, name, kind, info=None, detail="", size="", remove=None, data_dir=None,
+                 removable=True, key=None):
+        self.name = name
+        self.kind = kind            # flatpak | store | android | windows | local | kit | container | system
+        self.info = info            # Gio.DesktopAppInfo, for the icon and Open
+        self.detail = detail
+        self.size = size
+        self.remove = remove        # argv, or a callable for "local"
+        self.data_dir = data_dir    # Flatpak: ~/.var/app/<id>
+        self.removable = removable
+        self.key = key or name
+
+
+def run(argv, timeout=60):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def exec_program(info):
+    """The program a desktop entry starts, as a path (or None)."""
+    cmd = info.get_string("Exec") or ""
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    prog = argv[0]
+    return prog if os.path.isabs(prog) else shutil.which(prog)
+
+
+def collect():
+    """Find every app. Slow (flatpak, pacman, the store helper): runs off the main thread."""
+    infos = {}
+    for a in Gio.AppInfo.get_all():
+        if isinstance(a, Gio.DesktopAppInfo) and a.should_show():
+            infos[a.get_id()] = a
+    by_name = {}
+    for a in infos.values():
+        by_name.setdefault(a.get_name().casefold(), a)
+    yours, used = [], set()
+
+    # Flatpak apps (per-user and system-wide).
+    out = run(["flatpak", "list", "--app", "--columns=installation,application,name,version,size"])
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        inst, fid, name, version, size = parts[:5]
+        did = fid + ".desktop"
+        info = infos.get(did)
+        used.add(did)
+        where = "--system" if inst == "system" else "--user"
+        yours.append(AppEntry(
+            info.get_name() if info else name, "flatpak", info,
+            "Flatpak" + (" · version %s" % version if version else ""), size,
+            ["flatpak", "uninstall", where, "-y", "--noninteractive", fid],
+            os.path.join(HOME, ".var/app", fid), key="flatpak:" + fid))
+
+    # Velotic Store's Essentials and apps installed with their maker's installer.
+    import json
+    try:
+        store = json.loads(run(["flow-store-helper", "installed"]) or "[]")
+    except ValueError:
+        store = []
+    for it in store:
+        sid, name = it.get("id", ""), it.get("name", "")
+        if ":" not in sid or sid.startswith(("flow:", "pkg:flowos")):
+            continue  # Flatpaks are listed above; flow: and flowos packages are parts of Flow OS
+        info, size = None, ""
+        if sid.startswith("pkg:"):
+            pkg = sid[4:]
+            for path in run(["pacman", "-Qlq", pkg]).splitlines():
+                if path.endswith(".desktop") and "/applications/" in path:
+                    info = infos.get(os.path.basename(path)) or info
+            m = re.search(r"^Installed Size\s*:\s*(.+)$", run(["pacman", "-Qi", pkg]), re.M)
+            size = m.group(1).strip() if m else ""
+            detail = "Essentials from Velotic Store · Arch package %s" % pkg
+        else:
+            info = by_name.get(name.casefold())
+            detail = "Installed with its maker's installer"
+        if info is not None:
+            used.add(info.get_id())
+        yours.append(AppEntry(info.get_name() if info else name, "store", info, detail, size,
+                              ["flow-store-helper", "remove", sid], key="store:" + sid))
+
+    # Apps whose menu entry lives in your home folder.
+    for did, info in infos.items():
+        path = info.get_filename() or ""
+        if did in used or os.path.dirname(path) != LOCAL_APPS:
+            continue
+        used.add(did)
+        if did in KIT_DESKTOP:
+            yours.append(AppEntry(info.get_name(), "kit", info, "Flow Desktop Kit",
+                                  remove=["sh", KIT_UNINSTALLER, "--uninstall"],
+                                  removable=os.path.exists(KIT_UNINSTALLER), key="kit:" + did))
+        elif did.startswith("waydroid."):
+            pkg = did[len("waydroid."):-len(".desktop")]
+            yours.append(AppEntry(info.get_name(), "android", info, "Android app · %s" % pkg,
+                                  remove=["flow-android-remove", pkg], key="android:" + pkg))
+        elif did.startswith("flowwin-"):
+            yours.append(AppEntry(info.get_name(), "windows", info, "Windows program",
+                                  remove=["flow-exe", "--uninstaller"], key="win:" + did))
+        elif "distrobox-enter" in (info.get_string("Exec") or ""):
+            box = re.search(r"-n\s+(\S+)", info.get_string("Exec") or "")
+            yours.append(AppEntry(info.get_name(), "container", info,
+                                  "In the Linux container “%s”" % (box.group(1) if box else "?"),
+                                  removable=False, key="box:" + did))
+        else:
+            prog = exec_program(info)
+            files = [path] + ([prog] if prog and os.path.dirname(os.path.realpath(prog)) ==
+                              os.path.realpath(LOCAL_BIN) else [])
+            yours.append(AppEntry(info.get_name(), "local", info, "Added to your home folder",
+                                  remove=files, key="local:" + did))
+
+    # Everything else came with Flow OS.
+    system = [AppEntry(i.get_name(), "system", i, i.get_description() or "", removable=False,
+                       key="sys:" + did)
+              for did, i in infos.items() if did not in used]
+    key = lambda e: e.name.casefold()  # noqa: E731
+    return sorted(yours, key=key), sorted(system, key=key)
+
+
+def dir_size(path):
+    out = run(["du", "-sb", path], timeout=120)
+    try:
+        return int(out.split()[0])
+    except (IndexError, ValueError):
+        return 0
+
+
+class AppRow(Adw.ActionRow):
+    def __init__(self, win, entry):
+        super().__init__(title=GLib.markup_escape_text(entry.name), css_classes=["app-row"])
+        self.win, self.entry = win, entry
+        subtitle = " · ".join(x for x in (entry.detail, entry.size) if x)
+        self.set_subtitle(GLib.markup_escape_text(subtitle))
+        self.set_subtitle_lines(1)
+        icon = entry.info.get_icon() if entry.info else None
+        img = Gtk.Image(css_classes=["app-icon"])
+        if icon is not None:
+            img.set_from_gicon(icon)
+        else:
+            img.set_from_icon_name("application-x-executable")
+        self.add_prefix(img)
+
+        self.actions = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        if entry.info is not None and entry.kind != "kit":
+            b = Gtk.Button(label="Open", css_classes=["flat"])
+            b.connect("clicked", lambda *_: self.win.open_app(entry))
+            self.actions.append(b)
+        if entry.removable:
+            label = "Uninstall…" if entry.kind == "windows" else "Uninstall"
+            b = Gtk.Button(label=label, css_classes=["destructive-action"])
+            b.connect("clicked", lambda *_: self.win.ask_uninstall(self))
+            self.actions.append(b)
+        elif entry.kind == "container":
+            self.actions.append(Gtk.Label(label="Remove inside its container", css_classes=["dim-label"]))
+        self.busy = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER, visible=False)
+        self.busy.append(Adw.Spinner())
+        self.busy.append(Gtk.Label(label="Uninstalling…", css_classes=["dim-label"]))
+        self.add_suffix(self.actions)
+        self.add_suffix(self.busy)
+
+    def set_busy(self, on):
+        self.actions.set_visible(not on)
+        self.busy.set_visible(on)
+
+    def matches(self, text):
+        return not text or text in self.entry.name.casefold() or text in self.entry.detail.casefold()
+
+
+class AppsWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Installed Apps")
+        self.set_default_size(680, 820)
+        self.rows = []
+        self.busy_keys = set()
+        self._reload_id = 0
+
+        self.toasts = Adw.ToastOverlay()
+        view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        self.search_btn = Gtk.ToggleButton(icon_name="system-search-symbolic", tooltip_text="Search")
+        header.pack_start(self.search_btn)
+        view.add_top_bar(header)
+        self.search = Gtk.SearchEntry(placeholder_text="Search apps", hexpand=True)
+        self.search.connect("search-changed", lambda *_: self.apply_filter())
+        bar = Gtk.SearchBar(child=Adw.Clamp(child=self.search, maximum_size=520))
+        bar.connect_entry(self.search)
+        bar.set_key_capture_widget(self)
+        self.search_btn.bind_property("active", bar, "search-mode-enabled",
+                                      GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+        view.add_top_bar(bar)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        loading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                          valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+        loading.append(Adw.Spinner(width_request=32, height_request=32))
+        loading.append(Gtk.Label(label="Finding your apps…", css_classes=["dim-label"]))
+        self.stack.add_named(loading, "loading")
+
+        self.page = Adw.PreferencesPage()
+        self.yours = Adw.PreferencesGroup(
+            title="Your apps",
+            description="Apps you added, from Velotic Store, Flatpak, Android or Windows. "
+                        "Uninstall asks first.")
+        self.system = Adw.PreferencesGroup(
+            title="Came with Flow OS",
+            description="Part of Flow OS, so they stay. Flow needs some of them to work.")
+        self.page.add(self.yours)
+        self.page.add(self.system)
+        self.stack.add_named(self.page, "list")
+        self.stack.add_named(Adw.StatusPage(icon_name="system-search-symbolic", title="No apps found",
+                                            description="Try a different name."), "empty")
+        view.set_content(self.stack)
+        self.toasts.set_child(view)
+        self.set_content(self.toasts)
+
+        self.monitor = Gio.AppInfoMonitor.get()
+        self.monitor.connect("changed", lambda *_: self.reload_soon())
+        self.reload()
+
+    # ---- list
+    def reload_soon(self):
+        if self._reload_id:
+            GLib.source_remove(self._reload_id)
+        self._reload_id = GLib.timeout_add(800, self._reload_now)
+
+    def _reload_now(self):
+        self._reload_id = 0
+        self.reload()
+        return False
+
+    def reload(self):
+        if not self.rows:
+            self.stack.set_visible_child_name("loading")
+
+        def work():
+            yours, system = collect()
+            GLib.idle_add(self.populate, yours, system)
+        threading.Thread(target=work, daemon=True).start()
+
+    def populate(self, yours, system):
+        for r in self.rows:
+            r.group.remove(r)
+        for group in (self.yours, self.system):
+            group.set_header_suffix(None)
+        self.rows = []
+        for group, entries in ((self.yours, yours), (self.system, system)):
+            for e in entries:
+                row = AppRow(self, e)
+                row.group = group
+                row.set_busy(e.key in self.busy_keys)
+                group.add(row)
+                self.rows.append(row)
+        self.yours.set_header_suffix(Gtk.Label(label="%d apps" % len(yours),
+                                               css_classes=["dim-label", "summary"]))
+        self.apply_filter()
+        return False
+
+    def apply_filter(self):
+        text = self.search.get_text().strip().casefold()
+        shown = {self.yours: 0, self.system: 0}
+        for r in self.rows:
+            ok = r.matches(text)
+            r.set_visible(ok)
+            if ok:
+                shown[self.yours if r.entry.kind != "system" else self.system] += 1
+        for g, n in shown.items():
+            g.set_visible(n > 0)
+        self.stack.set_visible_child_name("list" if any(shown.values()) or not self.rows else "empty")
+
+    # ---- actions
+    def open_app(self, entry):
+        try:
+            entry.info.launch([], self.get_display().get_app_launch_context())
+        except GLib.Error as e:
+            self.toast("Couldn't open %s: %s" % (entry.name, e.message))
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=4))
+
+    def ask_uninstall(self, row):
+        e = row.entry
+        if e.kind == "windows":
+            # Windows programs remove themselves with their own uninstaller.
+            self.start(row, e.remove, success="Opened the Windows uninstaller. Pick %s there." % e.name)
+            return
+        bodies = {
+            "flatpak": "%s will be removed from this PC. Your own files (documents, pictures and so on) "
+                       "aren't touched." % e.name,
+            "store": "%s will be removed by Velotic Store's helper.%s" % (
+                e.name, " Flow will ask for your password." if e.remove[-1].startswith("pkg:") else ""),
+            "android": "%s will be removed from Android apps." % e.name,
+            "local": "%s's menu entry%s will be moved to the Trash, so you can restore it later." % (
+                e.name, " and program" if len(e.remove) > 1 else ""),
+            "kit": "This removes the whole Flow Desktop Kit: Appearance, the Mac-style dock, the top "
+                   "bar and Installed Apps. Flow's own look, top bar and taskbar come back.",
+        }
+        d = Adw.AlertDialog(heading="Uninstall %s?" % e.name, body=bodies.get(e.kind, ""))
+        d.add_response("cancel", "Cancel")
+        d.add_response("uninstall", "Uninstall")
+        d.set_response_appearance("uninstall", Adw.ResponseAppearance.DESTRUCTIVE)
+        d.set_default_response("cancel")
+        d.set_close_response("cancel")
+        check = None
+        if e.kind == "flatpak" and e.data_dir and os.path.isdir(e.data_dir):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            check = Gtk.CheckButton(label="Also delete its settings and data")
+            note = Gtk.Label(label="Checking how much space it uses…", xalign=0, wrap=True,
+                             css_classes=["dim-label", "caption"], margin_start=28)
+            box.append(check)
+            box.append(note)
+            d.set_extra_child(box)
+
+            def sized(n):
+                text = "Uses %s in %s." % (GLib.format_size(n), e.data_dir.replace(HOME, "~"))
+                if "Steam" in e.name:
+                    text += " For Steam this includes your installed games."
+                elif n > 1 << 30:
+                    text += " That can include downloads and saved files it keeps for you."
+                note.set_label(text)
+                return False
+            threading.Thread(target=lambda: GLib.idle_add(sized, dir_size(e.data_dir)), daemon=True).start()
+
+        def answered(_d, response):
+            if response != "uninstall":
+                return
+            argv = e.remove
+            if e.kind == "flatpak" and check is not None and check.get_active():
+                argv = argv[:-1] + ["--delete-data", argv[-1]]
+            self.start(row, argv, success="%s was uninstalled." % e.name)
+        d.connect("response", answered)
+        d.present(self)
+
+    def start(self, row, argv, success):
+        e = row.entry
+        if e.kind == "local":
+            return self.trash_local(row, success)
+        if DRY_RUN:
+            argv = ["sh", "-c", 'echo "would run: $*"; sleep 1.5', "sh", *argv]
+        try:
+            proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+        except GLib.Error as err:
+            self.failed(e, err.message)
+            return
+        if e.kind == "windows":
+            self.toast(success)
+            return
+        self.busy_keys.add(e.key)
+        row.set_busy(True)
+
+        def done(p, res):
+            try:
+                _ok, out, _err = p.communicate_utf8_finish(res)
+            except GLib.Error as err:
+                out = err.message
+            self.busy_keys.discard(e.key)
+            row.set_busy(False)
+            if DRY_RUN:
+                print(out.strip(), flush=True)
+                self.toast("Test mode: " + out.strip())
+            elif p.get_successful():
+                self.toast(success)
+                if e.kind == "kit":
+                    GLib.timeout_add(2500, lambda: self.get_application().quit())
+                self.reload()
+            else:
+                self.failed(e, out)
+        proc.communicate_utf8_async(None, None, done)
+
+    def trash_local(self, row, success):
+        e = row.entry
+        if DRY_RUN:
+            print("would move to Trash: %s" % " ".join(e.remove), flush=True)
+            self.toast("Test mode: would move %s to the Trash" % e.name)
+            return
+        try:
+            for path in e.remove:
+                Gio.File.new_for_path(path).trash(None)
+        except GLib.Error as err:
+            self.failed(e, err.message)
+            return
+        self.toast(success)
+        self.reload()
+
+    def failed(self, e, output):
+        lines = [l for l in (output or "").strip().splitlines() if l.strip()]
+        d = Adw.AlertDialog(heading="Couldn't uninstall %s" % e.name,
+                            body="\n".join(lines[-6:]) or "It stopped without saying why.")
+        d.add_response("ok", "OK")
+        d.present(self)
+
+
+class AppsApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        # Flow's own apps use icons from Flow's icon theme, which WhiteSur doesn't fall back to.
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        for d in ("/usr/share/icons/FlowOS/scalable/apps", os.path.join(DATA, "icons/FlowOS/scalable/apps")):
+            if os.path.isdir(d):
+                theme.add_search_path(d)
+
+    def do_activate(self):
+        win = self.get_active_window() or AppsWindow(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(AppsApp().run(sys.argv))
