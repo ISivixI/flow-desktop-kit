@@ -1,17 +1,20 @@
 #!/bin/sh
-# Installs the Flow OS desktop kit for the current user: the Appearance app, Installed Apps, and the
-# Mac-style dock with its Launchpad and GNOME-style top bar. Nothing outside your home
-# folder is changed.
+# Installs the Flow OS desktop kit for the current user: the Appearance app, Installed Apps, RGB
+# Lighting, OS Switcher, and the Mac-style dock with its Launchpad and GNOME-style top bar. Nothing
+# outside your home folder is changed. (OS Switcher asks for your password when you first open it.)
 #   ./install.sh              install (downloads WhiteSur icons and gtk4-layer-shell if missing)
 #   ./install.sh --uninstall  put Flow's look, top bar and taskbar back, then remove the apps
 set -e
 here="$(cd "$(dirname "$0")" && pwd)"
-# RGB Lighting is written in Rust: build it wherever Rust and GTK's build files are (this may be a
-# container, before switching to the host below). Without them the other apps install as usual.
-if [ "$1" != "--uninstall" ] && [ -d "$here/flow-rgb" ] && command -v cargo >/dev/null \
+# RGB Lighting and OS Switcher are written in Rust: build them wherever Rust and GTK's build files
+# are (this may be a container, before switching to the host below). Without them the other apps
+# install as usual.
+if [ "$1" != "--uninstall" ] && command -v cargo >/dev/null \
    && pkg-config --exists gtk4 libadwaita-1 2>/dev/null; then
   echo "Building RGB Lighting..."
   (cd "$here/flow-rgb" && cargo build --release --quiet)
+  echo "Building OS Switcher..."
+  (cd "$here/flow-switcher" && cargo build --release --quiet)
 fi
 if [ -n "$CONTAINER_ID" ] && command -v distrobox-host-exec >/dev/null; then
   exec distrobox-host-exec sh "$here/install.sh" "$@"     # Flow apps run on the host
@@ -28,14 +31,21 @@ if [ "$1" = "--uninstall" ]; then
         "$ICONS/hicolor/scalable/apps/org.flowos.InstalledApps.svg" "$HOME/.config/autostart/flow-dock.desktop" \
         "$HOME/.config/autostart/flow-appearance-login.desktop" \
         "$BIN/flow-rgb" "$APPS/org.flowos.RGB.desktop" "$ICONS/hicolor/scalable/apps/org.flowos.RGB.svg" \
-        "$HOME/.config/autostart/flow-rgb-restore.desktop"
-  rm -rf "$HOME/.local/share/flow-desktop-kit"
+        "$HOME/.config/autostart/flow-rgb-restore.desktop" \
+        "$BIN/flow-switcher" "$APPS/org.flowos.Switcher.desktop" \
+        "$ICONS/hicolor/scalable/apps/org.flowos.Switcher.svg" \
+        "$ICONS/hicolor/symbolic/apps/org.flowos.Switcher-symbolic.svg"
+  rm -rf "$HOME/.local/share/flow-desktop-kit" "$HOME/.local/share/flow-switcher" "$HOME/.cache/flow-switcher"
   # The pointer override (a "FlowOS-Cursors" theme in the home folder), only if Appearance wrote it.
   if head -1 "$ICONS/FlowOS-Cursors/index.theme" 2>/dev/null | grep -q "^# Written by Flow Appearance"; then
     rm -rf "$ICONS/FlowOS-Cursors"
   fi
   if [ -f /etc/udev/rules.d/60-flow-rgb.rules ]; then
     echo "RGB Lighting's access rule stays; to remove it: sudo rm /etc/udev/rules.d/60-flow-rgb.rules"
+  fi
+  if [ -x /usr/local/libexec/flow-switcher-helper ]; then
+    echo "OS Switcher's permission and the space it set aside stay; to remove them:"
+    echo "  sudo /usr/local/libexec/flow-switcher-helper remove"
   fi
   echo "Removed. Flow's look, top bar, taskbar, Super key and pointer are back."
   echo "(WhiteSur icons and the macOS/We10XOS pointers stay in $ICONS; delete them if you like.)"
@@ -98,6 +108,19 @@ if [ -x "$here/flow-rgb/target/release/flow-rgb" ]; then
   sed "s|^Exec=.*|Exec=$BIN/flow-rgb|" "$here/flow-rgb/org.flowos.RGB.desktop" > "$APPS/org.flowos.RGB.desktop"
 else
   echo "RGB Lighting skipped: it needs Rust to build. On Flow OS: sudo pacman -S rust pkgconf, then run this again."
+fi
+# The helper is only copied beside the app here. "Allow" in OS Switcher installs it, with your password.
+if [ -x "$here/flow-switcher/target/release/flow-switcher" ]; then
+  install -Dm755 "$here/flow-switcher/target/release/flow-switcher" "$BIN/flow-switcher"
+  install -Dm755 "$here/flow-switcher/target/release/flow-switcher-helper" \
+    "$HOME/.local/share/flow-switcher/flow-switcher-helper"
+  install -Dm644 "$here/flow-switcher/org.flowos.Switcher.svg" "$ICONS/hicolor/scalable/apps/org.flowos.Switcher.svg"
+  install -Dm644 "$here/flow-switcher/org.flowos.Switcher-symbolic.svg" \
+    "$ICONS/hicolor/symbolic/apps/org.flowos.Switcher-symbolic.svg"
+  sed "s|^Exec=.*|Exec=$BIN/flow-switcher|" "$here/flow-switcher/org.flowos.Switcher.desktop" \
+    > "$APPS/org.flowos.Switcher.desktop"
+else
+  echo "OS Switcher skipped: it needs Rust to build. On Flow OS: sudo pacman -S rust pkgconf, then run this again."
 fi
 gtk-update-icon-cache -q -t "$ICONS/hicolor" 2>/dev/null || true
 update-desktop-database "$APPS" 2>/dev/null || true

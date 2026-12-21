@@ -48,6 +48,15 @@ the Super key, and one simple **Appearance** app to set it all up, or to put Flo
 
 ![RGB Lighting](docs/rgb-lighting.png)
 
+- **OS Switcher** (written in Rust): finds the other systems on this PC (Windows, Fedora, Bazzite and
+  more) and goes straight to one, with no boot menu. **Switch** saves your open apps to disk so they
+  are there when you return. **Restart** closes them. It's also in the top bar, next to the
+  performance mode.
+
+![OS Switcher](docs/os-switcher.png)
+
+![OS Switcher in the top bar](docs/os-switcher-topbar.png)
+
 ![Dock and top bar settings](docs/appearance-dock-topbar.png)
 
 ![Performance mode menu](docs/performance-mode.png)
@@ -67,11 +76,12 @@ libadwaita) comes with Flow.
 
 3. Open **Appearance** from the Start menu and pick **GNOME with Mac dock**.
 
-Installed Apps and RGB Lighting also appear in the Start menu. RGB Lighting is built from source
-when Rust is available; on Flow OS, `sudo pacman -S rust pkgconf` before running the installer.
+Installed Apps, RGB Lighting and OS Switcher also appear in the Start menu. RGB Lighting and OS
+Switcher are built from source when Rust is available; on Flow OS, `sudo pacman -S rust pkgconf`
+before running the installer.
 
-The installer only writes to your home folder and never asks for a password. If they're missing it
-downloads:
+The installer only writes to your home folder and never asks for a password. (OS Switcher and RGB
+Lighting ask for it when you first open them.) If they're missing it downloads:
 - [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell), from the Arch mirror, checked against
   pacman's signed package list
 - the [WhiteSur icons](https://github.com/vinceliuice/WhiteSur-icon-theme) (only the icon files are
@@ -153,6 +163,28 @@ Built and tested on Flow OS with Wayfire, December 2026.
   in at the screen (not every account) can use it.
 - Your choice is kept in `~/.config/flow-rgb/settings.json` and put back at sign-in by
   `flow-rgb --restore`. From a terminal: `flow-rgb --probe`, `flow-rgb --set all static ff0000`.
+
+### OS Switcher
+
+- It reads the boot entries your motherboard keeps (UEFI) and sets `BootNext`: which one starts next,
+  one time only. The normal boot order is never changed.
+- **Allow** installs a small helper at `/usr/local/libexec/flow-switcher-helper`, and a rule in
+  `/etc/polkit-1/rules.d/49-flow-switcher.rules` that lets your account run it without a password
+  while you're signed in at the screen. The helper can only choose the next system, set up Switch, and
+  undo both.
+- **Switch** hibernates Flow, then restarts instead of switching off. It needs disk space about the
+  size of your memory. If that isn't there yet, **Set up** makes a swap file in `/var/lib/flow-switcher`,
+  adds it to `/etc/fstab`, and adds the `resume` step to the files that start Flow. If the new startup
+  files don't check out, it puts everything back.
+- Linux can't hibernate while Secure Boot is on. Restart still works then.
+- Before it hibernates, it disconnects the disks another system could write to (the boot partition,
+  Windows disks, USB disks) and connects them again when you return. If one is in use, it stops and
+  tells you which.
+- While Flow is saved, don't change its own partition from the other system.
+- To come back, restart the other system and pick Flow as usual. On Windows, turn off Fast Startup if
+  you want to open Windows disks in Flow.
+- From a terminal: `flow-switcher --list`. To undo Allow and Set up:
+  `sudo /usr/local/libexec/flow-switcher-helper remove`.
 
 ## Credits and licence
 

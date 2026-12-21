@@ -180,7 +180,7 @@ DOCK_DEFAULTS = {
                "flow-calc", "flow-settings", "org.flowos.Appearance"],
     "icon_size": 48, "magnification": 1.8, "icon_theme": "WhiteSur-dark",
     "replace_taskbar": True, "show_launchpad": True, "show_trash": True,
-    "top_bar": True, "show_mode": True, "clock_weekday": True,
+    "top_bar": True, "show_mode": True, "show_switcher": True, "clock_weekday": True,
 }
 
 

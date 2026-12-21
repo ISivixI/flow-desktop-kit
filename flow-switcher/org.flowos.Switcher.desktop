@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OS Switcher
+Comment=Go straight to another system on this PC, without the boot menu
+Exec=flow-switcher
+Icon=org.flowos.Switcher
+Categories=System;
+Keywords=windows;linux;dual boot;boot;restart;hibernate;switch;system;
+StartupWMClass=org.flowos.Switcher
+StartupNotify=true

@@ -51,10 +51,12 @@ DEFAULTS = {
     "hide_on_maximize": True,
     "top_bar": True,
     "show_mode": True,        # Flow's performance mode pill on the top bar
+    "show_switcher": True,    # OS Switcher's pill, when this PC has another system
     "clock_weekday": True,
     "clock_24h": None,        # None: follow Flow's own clock setting
 }
 
+SWITCHER = os.path.join(HOME, ".local/bin/flow-switcher")  # OS Switcher, from this kit
 FLOW_PARTS = ["bar", "taskbar", "start", "control", "lock", "idle", "osk",
               "desktop", "root", "installer"]
 
@@ -1608,6 +1610,16 @@ class TopBar:
         right = Gtk.Box(margin_end=4)
         self.tray_box = Gtk.Box()
         right.append(self.tray_box)
+        ob = Gtk.Box(spacing=6)
+        ob.append(Gtk.Image(icon_name="org.flowos.Switcher-symbolic"))
+        self.os_label = Gtk.Label()
+        ob.append(self.os_label)
+        self.os_btn = self._button(child=ob)
+        self.os_btn.add_css_class("mode")
+        self.os_btn.set_tooltip_text("Go to another system")
+        self.os_btn.set_valign(Gtk.Align.CENTER)
+        self.os_btn.connect("clicked", lambda b: dock.load_switcher(lambda: self._os_menu(b)))
+        right.append(self.os_btn)
         mb = Gtk.Box(spacing=6)
         self.mode_img = Gtk.Image()
         self.mode_label = Gtk.Label()
@@ -1643,6 +1655,7 @@ class TopBar:
         self.update_status()
         self.update_tray()
         self.update_mode()
+        self.update_switcher()
 
     @staticmethod
     def _button(**kw):
@@ -1680,6 +1693,47 @@ class TopBar:
         if entry and self.mode_label.get_label() != entry[1]:
             self.mode_label.set_label(entry[1])
             self.mode_img.set_from_icon_name(entry[2])
+
+    def update_switcher(self):
+        data = self.dock.switcher
+        self.os_btn.set_visible(bool(data.get("systems")) and self.dock.cfg.get("show_switcher", True))
+        here = data.get("here") or ""
+        if self.os_label.get_label() != here:
+            self.os_label.set_label(here)
+
+    def _os_menu(self, btn):
+        data = self.dock.switcher
+        if not data.get("systems") or not btn.get_mapped():
+            return
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=6, margin_end=6)
+        head = Gtk.Label(label="Go to another system", xalign=0, margin_bottom=2)
+        head.add_css_class("heading")
+        rows.append(head)
+        pop = Gtk.Popover(child=rows)
+        pop.add_css_class("tb-pop")
+
+        def button(label, tip, option, system):
+            b = Gtk.Button(label=label, tooltip_text=tip, valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda *_: (pop.popdown(), self.dock.run_switcher(option, system["id"])))
+            return b
+
+        for system in data["systems"]:
+            row = Gtk.Box(spacing=10)
+            if system.get("icon"):
+                row.append(Gtk.Image(file=system["icon"], pixel_size=30))
+            row.append(Gtk.Label(label=system["name"], xalign=0, hexpand=True, margin_end=18))
+            row.append(button("Restart", "Close your apps and restart into " + system["name"], "--ask", system))
+            if data.get("can_switch"):
+                b = button("Switch", "Save your open apps and go to " + system["name"], "--switch", system)
+                b.add_css_class("suggested-action")
+                row.append(b)
+            rows.append(row)
+        note = Gtk.Label(label="Switch keeps your apps for when you return." if data.get("can_switch") else
+                         "Restart closes your open apps.", xalign=0, margin_top=2)
+        note.add_css_class("dim-label")
+        note.add_css_class("caption")
+        rows.append(note)
+        self.popup(pop, btn)
 
     def _mode_menu(self, btn):
         current = self.dock.flow_mode()
@@ -1975,6 +2029,7 @@ class Dock(Gtk.Application):
         self._refresh_pending = False
         self._paint_cache = {}
         self.bars = {}            # Gdk.Monitor -> TopBar
+        self.switcher = {}        # what OS Switcher found: the systems on this PC
         self.status = None
         self.tray = None
         self.outputs = {}         # Wayfire outputs by connector name
@@ -2014,6 +2069,7 @@ class Dock(Gtk.Application):
             self.iface = None
         self.update_style()
 
+        self.load_switcher()
         self.cfg_monitor = Gio.File.new_for_path(CONFIG_FILE).monitor_file(Gio.FileMonitorFlags.NONE, None)
         self.cfg_monitor.connect("changed", self._on_config_changed)
         self.app_monitor = Gio.AppInfoMonitor.get()
@@ -2086,7 +2142,33 @@ class Dock(Gtk.Application):
         for bar in self.bars.values():
             bar.update_clock()
             bar.update_mode()
+            bar.update_switcher()
         return True
+
+    def load_switcher(self, then=None):
+        """Ask OS Switcher which other systems are on this PC, then call `then`."""
+        def done(p, res):
+            try:
+                _ok, out, _err = p.communicate_utf8_finish(res)
+                data = json.loads(out or "{}")
+            except (GLib.Error, ValueError):
+                data = {}
+            self.switcher = data if isinstance(data, dict) else {}
+            for bar in self.bars.values():
+                bar.update_switcher()
+            if then:
+                then()
+        try:
+            proc = quiet_launcher().spawnv([SWITCHER, "--json"])
+        except GLib.Error:
+            self.switcher = {}  # not installed
+            return False
+        proc.communicate_utf8_async(None, None, done)
+        return False
+
+    def run_switcher(self, option, system):
+        subprocess.Popen(_own_scope([SWITCHER, option, system]), env=clean_env(), start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _flow_settings(self):
         """Flow's shell settings (accent, mode, clock...), re-read only when the file changes."""

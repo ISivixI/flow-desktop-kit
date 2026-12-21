@@ -34,7 +34,8 @@ DATA = GLib.get_user_data_dir()
 LOCAL_APPS = os.path.join(DATA, "applications")
 LOCAL_BIN = os.path.join(HOME, ".local/bin")
 KIT_UNINSTALLER = os.path.join(DATA, "flow-desktop-kit", "install.sh")
-KIT_DESKTOP = {"org.flowos.Appearance.desktop", "org.flowos.InstalledApps.desktop", "org.flowos.RGB.desktop"}
+KIT_DESKTOP = {"org.flowos.Appearance.desktop", "org.flowos.InstalledApps.desktop", "org.flowos.RGB.desktop",
+               "org.flowos.Switcher.desktop"}
 
 CSS = """
 .app-icon { -gtk-icon-size: 40px; }
