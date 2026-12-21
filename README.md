@@ -152,7 +152,7 @@ downloaded icon and pointer themes stay in `~/.local/share/icons`; delete them i
   writes `~/.config/gtk-{3,4}.0/gtk.css` and gsettings; Flow's originals are backed up in
   `~/.local/share/flow-appearance/flow-backup`, and *Flow classic* restores them exactly.
 
-Built and tested on Flow OS with Wayfire, December 2026.
+Built and tested on Flow OS with Wayfire, December 2026 (OS Switcher: see below).
 
 ### RGB Lighting
 
@@ -165,6 +165,9 @@ Built and tested on Flow OS with Wayfire, December 2026.
   `flow-rgb --restore`. From a terminal: `flow-rgb --probe`, `flow-rgb --set all static ff0000`.
 
 ### OS Switcher
+
+> New: tested in a virtual PC with Fedora, not yet on Flow OS itself or with NVIDIA graphics. Save
+> your work before your first Switch.
 
 - It reads the boot entries your motherboard keeps (UEFI) and sets `BootNext`: which one starts next,
   one time only. The normal boot order is never changed.
